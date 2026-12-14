@@ -342,7 +342,7 @@ def plaka_duzenle(plaka_ham):
 if st.sidebar.button("API Baglanti Testi"):
     try:
         test = requests.get(
-            "https://bursakart.com.tr/api/wheremybus/overview/vehicles",
+           "https://www.google.com/",
             timeout=15
         )
         st.sidebar.write(f"HTTP KODU: {test.status_code}")
