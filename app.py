@@ -339,7 +339,7 @@ def plaka_duzenle(plaka_ham):
         if match: return f"{match.group(1)} {match.group(2)} {match.group(3)}"
         return p
     except: return plaka_ham
-        if st.sidebar.button("API Baglanti Testi"):
+if st.sidebar.button("API Baglanti Testi"):
     try:
         test = requests.get(
             "https://bursakart.com.tr/api/wheremybus/overview/vehicles",
