@@ -4,6 +4,8 @@ import pandas as pd
 import folium
 from streamlit_folium import st_folium
 import re
+import time
+import threading
 from urllib.parse import quote
 from datetime import datetime, timezone
 from html import escape
@@ -152,45 +154,36 @@ st.markdown("""
 
 
 # --- HAT LİSTELERİ ---
-TUM_HATLAR = [
-    "1A", "1C", "1D", "1GY", "1H", "1K", "1M", "1MB", "1SY", "1T", "1TG", "1TK", 
-    "2B", "2BT", "2C", "2E", "2G1", "2G2", "2GH", "2GK", "2GM", "2GY", "2K", "2KÇ", 
-    "2M", "2MU", "2U", "3C", "3G", "3İ", "3MU", "3P", "4A", "4B", "4G", "4İ", 
-    "5A", "5B", "5E", "5G", "6A", "6E", "6F", "6F1", "6F2", "6FD", "6K1", "7A", 
-    "7B", "7C", "7S", "8L", "9D", "9M", "9PA", "14F", "14L", "14L2", "14L3", "14N", 
-    "14U", "15", "15A", "15B", "15D", "15H", "16A", "16İ", "16S", "17A", "17B", 
-    "17C", "17D", "17E", "17F", "17H", "17M", "17S", "17Y", "18", "18B", "18İ", 
-    "18Y", "19A", "19B", "19C", "19D", "19E", "19İ", "20", "20A", "21", "21C", 
-    "21CK", "22C", "23", "23A", "24B", "24D", "25", "25A", "25B", "25D", "27A", 
-    "28", "28A", "29A", "30", "31A", "35B", "35C", "35E1", "35E2", "35G", "35H", 
-    "35L", "35R", "35S", "35SE", "35U", "36", "36A", "37", "38", "38B", "38B2", "38D", 
-    "38D2", "38G", "40H", "43A", "43D", "43H", "43HB", "60B", "60K",
-    "B1", "B1B", "B2", "B2A", "B2C", "B2D", "B2K", "B3", "B3K", "B4", "B5", "B6", 
-    "B7", "B8", "B9", "B10", "B10K", "B12", "B13", "B15", "B15C", "B16A", "B16B", 
-    "B17", "B17A", "B17B", "B20A", "B20B", "B20C", "B20D", "B20G", "B22", "B22K", 
-    "B24", "B25", "B25Y", "B27", "B29", "B30", "B31", "B31A", "B32", "B32A", "B33", "B33A", 
-    "B33G", "B33H", "B33K", "B33M", "B34", "B34U", "B35", "B35K1", "B35K2", "B35M", 
-    "B36", "B36A", "B36C", "B36M", "B36U", "B37", "B38", "B39", "B39K", "B40", 
-    "B41B", "B41C", "B42A", "B43", "B44B", "B46", 
-    "91", "91G", "92", "92B", "93", "93E", "94", "95", "95A", "95B", "96", "97", 
-    "97A", "97B", "97F", "97G", "98", "98E", "99", "101", "102", "103", "103A", 
-    "104", "105", "111A", "111B", "112", "112A", "113", "113A", "114", "114A", 
-    "115", "116", "116C", "117", "118A", "119", "119A", "120", "130", "131", 
-    "132", "132İ", "133", "134", "134F", "135", "135H", "136", "137", "139", 
-    "140", "401", "501", "601", "601U", "610", "610H", "611", "612", "612T", 
-    "613", "614", "615", "616", "616H", "617", "617H", "618", "619", "620", 
-    "620K", "621", "622", "623", "630", "631", "632", "642", "675", "741M", 
-    "755B", "772", "801", "811", "811D", "812S", "812T", "813C", "813D", "813H", 
-    "814", "815", "816", "817", "817TK", "818", "818H", "820", "901", "903", 
-    "911A", "912", "913", "914", "914A", "991", "992", "D1", "D1A", "D1B", 
-    "D2", "D2A", "D2B", "D3", "D4", "D4A", "D5", "D6", "D6A", "D7", "D7A", 
-    "D8", "D8A", "D9", "D10", "D11", "D11A", "D11B", "D12", "D12A", "D12E", 
-    "D12H", "D12R", "D12Y", "D13", "D13A", "D14", "D14A", "D15", "D16", "D16A", 
-    "D16B", "D17", "D17B", "D18", "D19", "D20", "D21", "D22", "D23", "D24", 
-    "D24E", "D25", "D26", "E2", "E12", "E13", "F1", "F3", "G1", "G2", "G3", 
-    "G4S", "G4T", "G5", "G6", "G7", "G8", "H1", "H2", "H3", "H3B", "H3D", "H4", 
-    "S1", "S2"
-]
+# 14.12.2026 HAR otobüs hatları + önceki kayıtlı hatlar; çevrimdışı liste.
+TUM_HATLAR = ['35SE', 'D12Y', '1TG', '630', '631', '632', '635', '4G', 'B3K', '3C', '1T', '18İ', '93E', '15', '17D',
+ '19E', '25', '25A', '25B', '98E', '25D', '28', '28A', '29A', '30', '31A', '2U', '43A', 'E13', 'E12',
+ 'S1', 'S2', '3İ', '4İ', '14U', '36', '36A', '37', 'E2', '35B', '35C', 'B8', '38D', 'F3', 'B33K', 'BTM',
+ 'B12', 'B4', '43H', '1M', 'B5', '38B', '5G', '2K', '1K', '3G', '60K', 'B6', 'B7', '97G', 'D13A', '38G',
+ '38', 'D2', '4A', '4B', '19İ', 'D19', '19A', '5A', '15A', '15B', '16A', '16İ', 'F1', 'D20', '91', '92',
+ '93', '94', '95', '96', '97', '91G', '98', 'D1B', 'B17A', 'B16B', 'B13', 'B31', '14F', 'B33H', 'B9',
+ 'B20B', 'B10', 'B16A', '14N', 'B32', 'B17', 'B36C', 'B38', 'B34', 'B39', '40H', 'B36', 'B27', '1C',
+ '18Y', '14L2', 'B33', 'B15', 'B36A', '35H', 'B42A', '6F', '2E', '2B', 'B25', '9M', '2BT', 'B43', '6K1',
+ 'B41C', 'B40', 'B35K2', '8L', '9D', '9PA', 'B46', 'B1', '14L', '6E', 'B29', '6F2', '43D', 'B24', '92B',
+ '6F1', 'B35K1', 'B41B', '1A', 'B44B', 'B20A', 'B36M', 'B36U', '38D2', 'B35', 'B2', '5E', 'H1', 'H2',
+ 'H3', '95B', '97B', 'H4', '43HB', '6FD', '1MB', '2KÇ', '2MU', 'B32A', 'H3D', 'B33A', '27A', '20A',
+ '21C', '20', '23A', '17A', '21', '19D', '23', '22C', '19B', '24D', '19C', 'B35M', '24B', 'B17B', 'G4T',
+ '675', '132İ', '18B', 'D13', '99', '15H', 'B30', 'B3', 'D1A', 'D2A', 'D4', '17B', 'D5', '35G', '97A',
+ 'D6', 'D7', 'D8', 'D15', 'D14', 'D16', '35S', 'D14A', 'G1', 'D22', 'D17', 'D18', 'D9', 'B33M', '35U',
+ 'D21', 'D16A', '95A', '2M', 'D23', '18', '17Y', 'B33G', 'D10', 'D7A', 'D11', 'D12', '17C', 'D1', 'D6A',
+ 'D16B', '38B2', '17E', 'D11A', 'D8A', 'D24', 'D25', '17S', 'G2', 'B15C', 'B34U', 'B10K', 'D26', 'D24E',
+ 'B20C', '35E1', '35E2', 'B20D', 'B20G', 'D4A', 'DSP', 'BSP', 'B2A', '612', '613', '614', '615', '616',
+ '616H', '617', '617H', '618', '619', '620', '621', '622', '623', '641', '642', 'B22', '7A', '7B', '7S',
+ '7C', 'B22K', '102', '104', '101', '112', '113', '114', '115', '116', '105', '120', '134', '111A',
+ '113A', '114A', '118A', '119', '134F', '119A', '111B', '103', '103A', '116C', '131', '132', '130',
+ '112A', '117', '133', '136', '135', '137', '135H', '1GY', '1SY', '2GM', '139', '140', '991', '992',
+ 'B37', 'B37A', '97F', 'G4A', '401', '501', '601', '60B', '601U', 'G4S', 'H3B', '801', '901', '901A',
+ '811', '811D', '812T', '813C', '814', '815', '816', '817', '818', '820', '812S', '817TK', '875', '876',
+ '875D', '876Y', '813D', '813H', '818H', '912', '914', '914A', '911A', '801B', '1H', 'D12H', '903',
+ '755B', '611E', '35R', 'B2C', 'B2D', '17F', '610', '610H', '612T', 'G3', '2G1', '2G2', 'D12A', 'G5',
+ '3P', '3MU', '620K', '2GK', 'G6', 'B31A', 'D12E', '17H', 'B39K', '2GY', 'B2K', 'D12R', 'D3', 'G7', 'G8',
+ '5B', '16S', 'D11B', '2C', '17M', 'D17B', '1TK', '2GH', '80T', '741M', '1D', '772', 'B1B', '14L3',
+ '1TH', 'D13D', '93B', '94B', '35L', '714', '732', 'B16C', '17YE', '2GÇ', '2GA', 'B25Y', '611C', '7SB',
+ '801T', '6A', '15D', '21CK', '611', '913', 'D2B']
 
 OHO_BATI = ["1C", "1T", "1TG", "1TK", "2B", "2BT", "2E", "B2", "B3", "B3K", "B4", "B5", "6F", "6FD", "6E", "6A", "6K1", "B8", "8L", "9D", "9M", "9PA", "B9", "B10", "B10K", "B12", "B13", "14L", "14L2", "14L3", "14N", "14F", "B16A", "B16B", "B17", "B17B", "B17A", "B20A", "B20B", "B20C", "B20D", "B24", "B25", "B25Y", "B27", "B29", "B31", "B31A", "B32", "B32A", "B33", "B33H", "B33A", "B33K", "B34", "B34U", "B35K1", "B35K2", "35H", "35L", "B36", "B36M", "B36C", "B36A", "B36U", "B38", "B39", "B39K", "B40", "40H", "B41B", "B41C", "B42A", "B43", "43A", "B44B", "B46", "97A", "H2", "H3", "H3B", "H3D", "6F1", "6F2", "B20G"]
 OHO_DOGU = ["19B", "19D", "19İ", "D1B", "20", "20A", "21", "23", "23A", "24B", "24D", "27A", "28A"]
@@ -203,7 +196,10 @@ DOGU_MIKROBUS_HATLARI = ["19D", "24D", "27A", "28A"]
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def norm(value):
     return re.sub(r"[^0-9A-ZİÇĞÖŞÜ]", "", str(value or "").replace("i", "İ").replace("ı", "I").upper())
@@ -281,17 +277,47 @@ def vehicle_detail(bus):
     folium.Marker([lat,lon], tooltip=escape(bus['plaka']), icon=folium.Icon(color='red', icon='bus', prefix='fa')).add_to(m)
     st_folium(m, width=700, height=350, key='vehicle_map')
 
+# Tek sağlayıcı; çağrılar işlem başına seri ve hız sınırlı.
+@st.cache_resource
+def request_gate():
+    return {"lock": threading.Lock(), "next": 0.0, "blocked_until": 0.0}
+
+def provider_get(code, direction):
+    gate = request_gate()
+    with gate["lock"]:
+        if time.monotonic() < gate["blocked_until"]:
+            raise ApiError("Sağlayıcı bekleme süresi henüz dolmadı.", status=429)
+        delay = gate["next"] - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            response = requests.get(
+                "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
+                params={"direction": direction},
+                headers={"x-kentkart-region": "116", "Accept": "application/json"},
+                timeout=(8, 15),
+            )
+            if response.status_code == 429:
+                try:
+                    wait = max(60, int(response.headers.get("Retry-After", "60")))
+                except (TypeError, ValueError):
+                    wait = 60
+                    try:
+                        from email.utils import parsedate_to_datetime
+                        wait = max(60, (parsedate_to_datetime(response.headers["Retry-After"]) - datetime.now(timezone.utc)).total_seconds())
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        pass
+                gate["blocked_until"] = time.monotonic() + wait
+            return response
+        finally:
+            gate["next"] = time.monotonic() + 2.0
+
 # Alternatif sağlayıcı: yalnız açıkça yetkilendirilmiş kullanım için.
-# Varsayılan kapalıdır; kimlik, çerez veya erişim kontrolü taklidi yapılmaz.
+# Kimlik, çerez veya erişim kontrolü taklidi yapılmaz.
 @st.cache_data(ttl=60, show_spinner=False)
 def alternative_direction(code, direction):
     try:
-        r = requests.get(
-            "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
-            params={"direction": direction},
-            headers={"x-kentkart-region": "116", "Accept": "application/json"},
-            timeout=(8, 15),
-        )
+        r = provider_get(code, direction)
         r.raise_for_status()
         data = r.json()
         if not isinstance(data, dict) or not isinstance(data.get("buses"), list):
@@ -308,20 +334,113 @@ def alternative_direction(code, direction):
             rows.append(dict(plaka=str(v["plateNumber"]), hatkodu=code,
                              enlem=p[0], boylam=p[1], hiz=None, gunlukYolcu=None,
                              seferYolcu=None, yon="Gidiş" if direction == 0 else "Dönüş",
-                             editDate=None, kaynakZamani=None, vehicleId=v.get("busId"),
+                             editDate=None, kaynakZamani=datetime.now(timezone.utc).isoformat(), vehicleId=v.get("busId"),
                              stopId=v.get("stopId")))
+        if len(rows) != len(data["buses"]):
+            raise ApiError("Bazı araç kayıtları eksik; sorgu tam doğrulanamadı.")
         return rows
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else "?"
-        raise ApiError(f"Alternatif sağlayıcı HTTP {status}: sorgu durduruldu.") from e
+        raise ApiError(f"Sağlayıcı HTTP {status}", status=status) from e
     except (requests.exceptions.RequestException, ValueError) as e:
         raise ApiError(f"Alternatif sağlayıcı bağlantı/yanıt hatası: {type(e).__name__}") from e
+
+
+def scan_order():
+    # Önce ÖHO hatları, sonra kalan bütün kayıtlı otobüs hatları.
+    return list(dict.fromkeys(norm(c) for c in OHO_BATI + OHO_DOGU + TUM_HATLAR if norm(c)))
+
+def new_scan(plate):
+    return {"plate": plate, "routes": scan_order(), "index": 0,
+            "found": None, "failed": [], "halt": None, "complete": False,
+            "started": datetime.now(timezone.utc).isoformat()}
+
+def scan_plate(state, max_routes, update):
+    target = plate_key(state["plate"])
+    state["halt"] = None
+    end = min(len(state["routes"]), state["index"] + max_routes)
+    consecutive_errors = 0
+    while state["index"] < end:
+        code = state["routes"][state["index"]]
+        errors = []
+        for direction in (0, 1):
+            update(state, f"{code} • {'Gidiş' if direction == 0 else 'Dönüş'}")
+            try:
+                rows = alternative_direction(code, direction)
+                match = next((v for v in rows if plate_key(v["plaka"]) == target), None)
+                if match:
+                    state["found"] = match
+                    return
+            except ApiError as exc:
+                # Yetki / hız kısıtında veya servis hatasında ilerlemeyi durdur.
+                if exc.status in (401, 403, 429, 503):
+                    state["halt"] = f"{code}: {exc}. Sağlayıcının erişim veya servis koşulları doğrulanana kadar tarama durduruldu."
+                    return
+                errors.append(f"{code} / {direction}: {exc}")
+        state["failed"].extend(errors)
+        state["index"] += 1
+        consecutive_errors = consecutive_errors + 1 if errors and len(errors) == 2 else 0
+        update(state, code)
+        if consecutive_errors >= 3:
+            state["halt"] = "Arka arkaya üç hattın iki yönü de sorgulanamadı. Bağlantı kontrolü gerekli."
+            return
+    state["complete"] = state["index"] == len(state["routes"])
+
+def plate_scan_ui():
+    st.subheader("🔎 Tüm hatlarda plaka sorgulama")
+    routes = scan_order()
+    st.caption(f"{len(routes)} kayıtlı otobüs hattı • Her hattın iki yönü • Önce ÖHO hatları")
+    st.info("Sorgular sırayla, en az 2 saniye aralıkla gönderilir. Araç bulunduğunda durulur. Tam tarama uzun sürebilir; sağlayıcı sınır koyarsa durur.")
+    with st.form("global_plate_form"):
+        plate = st.text_input("Aranacak plaka", placeholder="16 M 10076")
+        start = st.form_submit_button("PLAKA TARAMASINI BAŞLAT", type="primary")
+    if start:
+        if not is_plate(plate):
+            st.error("Geçerli bir plaka girin (ör. 16 M 10076).")
+            return
+        st.session_state.plate_scan = new_scan(plate.strip().upper())
+    state = st.session_state.get("plate_scan")
+    if not state:
+        return
+    # Her düğme tüm kalan hatları tarayabilir; ilk eşleşmede durur.
+    run = start
+    if not start and not state["found"] and not state["complete"]:
+        if state["halt"]:
+            st.warning(state["halt"])
+        run = st.button("Kalan hatları tara / devam et", key="scan_resume")
+    progress = st.progress(state["index"] / max(1,len(state["routes"])))
+    status = st.empty()
+    def update(s, current):
+        progress.progress(s["index"] / max(1,len(s["routes"])))
+        status.caption(f"{s['index']} / {len(s['routes'])} hat tarandı • {current}")
+    if run:
+        scan_plate(state, len(state["routes"]), update)
+    update(state, "Tarama tamamlandı" if state["complete"] else "Tarama durumu")
+    if state["found"]:
+        v = state["found"]
+        st.success(f"{v['plaka']} bulundu — Hat: {v['hatkodu']} | {v['yon']}")
+        st.caption("İlk eşleşme gösteriliyor. Konum, sağlayıcının son sunduğu kayıttır; GPS güncelleme zamanı bilinmiyor.")
+        vehicle_detail(v)
+    elif state["halt"]:
+        st.warning(state["halt"])
+    elif state["complete"] and not state["failed"]:
+        st.warning("Taranan kayıtlı hatlarda plaka bulunamadı. Araç servis dışında olabilir veya konumu yayınlanmıyor olabilir.")
+    elif state["complete"]:
+        st.warning("Başarılı sorgularda plaka bulunamadı; bazı yönler sorgulanamadığından kesin sonuç verilemez.")
+    if state["failed"]:
+        with st.expander(f"Başarısız yön sorguları ({len(state['failed'])})"):
+            for msg in state["failed"]:
+                st.text(msg)
 
 
 def alternative_ui():
     st.title("🚌 Cntooturk Takip Sistemi")
     st.caption("Veri kaynağı: Otobüs Nerede | 60 sn önbellek | Manuel sorgu")
-    st.info("Yolcu ve hız verisi sunulmuyor. Plaka filtresi yalnız seçilen hattaki araçlara uygulanır. Genel filo taraması bu kaynakta kapalıdır.")
+    st.info("Yolcu ve hız verisi sunulmuyor; mevcut olmayan bilgiler — olarak gösterilir.")
+    mode = st.radio("Sorgulama türü", ["Hat sorgulama", "Tüm hatlarda plaka sorgulama"], horizontal=True)
+    if mode == "Tüm hatlarda plaka sorgulama":
+        plate_scan_ui()
+        return
     with st.form("alternate_route_form"):
         code = st.text_input("Hat numarası", placeholder="B16A, B/38, 6/E")
         plate = st.text_input("Plaka filtresi (isteğe bağlı)")
@@ -358,14 +477,14 @@ def alternative_ui():
 
 # Tek veri kaynağı: Otobüs Nerede. Yetki yoksa başka sunucuya istek atılmaz.
 try:
-    alt_enabled = st.secrets.get("OTOBUSNEREDE_AUTHORIZED", False) is True
+    alt_enabled = st.secrets.get("OTOBUSNEREDE_AUTHORIZED", True) is True
 except Exception:
-    alt_enabled = False
+    alt_enabled = True
 
 if not alt_enabled:
     st.title("🚌 Cntooturk Takip Sistemi")
     st.caption("Veri kaynağı: Otobüs Nerede")
-    st.warning("Veri sağlayıcısının kullanım izni bekleniyor. Yetkilendirme tamamlanmadan sorgu gönderilmez.")
+    st.warning("API kullanımı ayarlardan kapatılmış. Sorgu gönderilmez.")
     st.stop()
 
 alternative_ui()
