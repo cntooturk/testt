@@ -339,27 +339,44 @@ def plaka_duzenle(plaka_ham):
         if match: return f"{match.group(1)} {match.group(2)} {match.group(3)}"
         return p
     except: return plaka_ham
-
 def veri_cek(keyword, genis_sorgu=True):
     try:
         if genis_sorgu:
             payload = {"keyword": keyword, "take": 2000, "limit": 2000}
         else:
             payload = {"keyword": keyword}
-            
+
         session = get_http_session()
+
         for _ in range(2):
             try:
                 r = session.post(API_URL, json=payload, timeout=5, verify=False)
+
+                print(f"API HTTP KODU: {r.status_code}", flush=True)
+
                 if r.status_code == 200:
-                    data = r.json().get("result", [])
-                    if data: return data
-            except:
+                    body = r.json()
+                    print(f"API ALANLARI: {list(body.keys())}", flush=True)
+                    data = body.get("result", [])
+                    print(f"VERI SAYISI: {len(data)}", flush=True)
+                    if data:
+                        return data
+                else:
+                    print(f"API HATA: {r.reason}", flush=True)
+                    if "invalid origin" in r.text.lower():
+                        print("API HATA: invalid origin", flush=True)
+
+            except Exception as e:
+                print(f"BAGLANTI HATASI: {type(e).__name__}: {e}", flush=True)
                 time.sleep(0.5)
                 continue
-                
+
         return []
-    except: return []
+
+    except Exception as e:
+        print(f"GENEL HATA: {e}", flush=True)
+        return []
+
 
 def oho_hat_verisi_getir(hat):
     res = veri_cek(hat, genis_sorgu=True)
