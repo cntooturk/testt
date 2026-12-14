@@ -4,6 +4,7 @@ import pandas as pd
 import folium
 from streamlit_folium import st_folium
 import re
+import unicodedata
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -262,22 +263,6 @@ def vehicle_table(rows):
             open_vehicle(bus)
         st.divider()
 
-def vehicle_detail(bus):
-    st.subheader(bus['plaka'])
-    a,b,c,d = st.columns(4)
-    metric(a, 'HAT', bus['hatkodu'] or '—')
-    metric(b, 'HIZ', '—' if bus['hiz'] is None else f"{bus['hiz']} km/sa")
-    metric(c, 'ANLIK YOLCU', '—')
-    metric(d, 'GÜNLÜK YOLCU', '—')
-    st.caption(f"Yön: {bus.get('yon') or 'Bilinmiyor'} | GPS: {fmt_time(bus.get('editDate'))} | Liste zamanı: {fmt_time(bus.get('kaynakZamani'))}")
-    lat, lon = bus['enlem'], bus['boylam']
-    a,b = st.columns(2)
-    a.link_button('Google Haritalar', f'https://www.google.com/maps?q={lat},{lon}', use_container_width=True)
-    b.link_button('Yandex Haritalar', f'https://yandex.com.tr/harita/?text={lat},{lon}', use_container_width=True)
-    m = folium.Map(location=[lat,lon], zoom_start=15)
-    folium.Marker([lat,lon], tooltip=escape(bus['plaka']), icon=folium.Icon(color='red', icon='bus', prefix='fa')).add_to(m)
-    st_folium(m, width=700, height=350, key='vehicle_map')
-
 # Tek sağlayıcı. Tüm kullanıcılar için ortak hız sınırı ve önbellek.
 # 4 eşzamanlı bağlantı, saniyede en fazla 4 yeni istek (sağlayıcının
 # resmi limiti bilinmediğinden 429/403/503 durumunda tarama durur).
@@ -300,9 +285,10 @@ def route_code(value):
 def shared_state():
     return {"lock": threading.RLock(), "next": 0.0, "blocked_until": 0.0,
             "blocked_status": None, "cache": {}, "last": {},
-            "local": threading.local(), "slots": threading.BoundedSemaphore(MAX_WORKERS)}
+            "local": threading.local(), "slots": threading.BoundedSemaphore(MAX_WORKERS),
+            "details": {}}
 
-def provider_get(code, direction, store):
+def provider_request(path, params, store):
     with store["slots"]:
         # Başlangıçlar arası mesafe; ağ beklerken diğer istekler de çalışabilir.
         with store["lock"]:
@@ -317,8 +303,8 @@ def provider_get(code, direction, store):
             local.session = requests.Session()
             local.session.headers.update({"x-kentkart-region": "116", "Accept": "application/json"})
         r = local.session.get(
-            "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
-            params={"direction": direction}, timeout=(5, 10),
+            "https://otobusnerede.com/api/" + path,
+            params=params, timeout=(5, 10),
         )
         if r.status_code in (401, 403, 429, 503):
             delay = 60
@@ -342,7 +328,7 @@ def alternative_direction(code, direction, store):
         if cached and time.monotonic() - cached[0] < CACHE_TTL:
             return cached[1]
     try:
-        r = provider_get(code, direction, store)
+        r = provider_request("routes/" + quote(code, safe="") + "/buses", {"direction": direction}, store)
         r.raise_for_status()
         data = r.json()
         if not isinstance(data, dict):
@@ -362,7 +348,7 @@ def alternative_direction(code, direction, store):
                              enlem=p[0], boylam=p[1], hiz=None, gunlukYolcu=None,
                              seferYolcu=None, yon="Gidiş" if direction == 0 else "Dönüş",
                              editDate=None, kaynakZamani=now, vehicleId=v.get("busId"),
-                             stopId=v.get("stopId")))
+                             stopId=v.get("stopId"), direction=direction, busLabel=v.get("busLabel")))
         if len(rows) != len(buses):
             raise ApiError("Bazı araç kayıtları eksik; sorgu tam doğrulanamadı.")
         with store["lock"]:
@@ -443,73 +429,269 @@ def find_plate(plate, store, update):
         keys = [last, (last[0], 1-last[1])] + keys
     return run_queries(keys, store, target, update)
 
+def detail_json(path, params, store, ttl):
+    key = (path, tuple(sorted(params.items())))
+    with store["lock"]:
+        cached = store["details"].get(key)
+        if cached and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+    try:
+        r = provider_request(path, params, store)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            raise ApiError("Beklenmeyen detay yanıtı.")
+        with store["lock"]:
+            store["details"][key] = (time.monotonic(), data)
+        return data
+    except requests.exceptions.HTTPError as e:
+        raise ApiError(f"Detay HTTP {e.response.status_code}", e.response.status_code) from e
+    except (requests.exceptions.RequestException, ValueError) as e:
+        raise ApiError(f"Detay bağlantı/yanıt hatası: {type(e).__name__}") from e
+
+
+def route_stops(code, direction, store):
+    data = detail_json("routes/" + quote(code, safe="") + "/stops", {"direction": direction}, store, 900)
+    if not isinstance(data.get("stops"), list):
+        raise ApiError("Durak listesi yanıt içinde yok.")
+    return data
+
+
+def stop_arrivals(stop_id, store):
+    if not re.fullmatch(r"[0-9]+", str(stop_id)):
+        raise ApiError("Geçersiz durak kimliği.")
+    data = detail_json("stops/" + quote(str(stop_id), safe="") + "/lines", {}, store, 45)
+    if str(data.get("stopId")) != str(stop_id) or not isinstance(data.get("arrivals"), list):
+        raise ApiError("Durak yanıtı doğrulanamadı.")
+    return data
+
+
+def ordered_stops(data):
+    rows = [x for x in data.get("stops", []) if isinstance(x, dict) and x.get("stopId") is not None]
+    try:
+        rows.sort(key=lambda x: int(x["seq"]))
+    except (ValueError, TypeError, KeyError):
+        return []
+    if len({int(x["seq"]) for x in rows}) != len(rows):
+        return []
+    return rows
+
+
+def associated_stops(bus, data):
+    stops = ordered_stops(data)
+    matches = [i for i,x in enumerate(stops) if str(x["stopId"]) == str(bus.get("stopId"))]
+    if len(matches) != 1:
+        return None, None, None
+    i = matches[0]
+    return stops[i], stops[i+1] if i+1 < len(stops) else None, len(stops)-i-1
+
+
+def fold(text):
+    return ''.join(c for c in unicodedata.normalize('NFKD', str(text).replace('ı','i').replace('İ','I')).upper() if not unicodedata.combining(c))
+
+
+def parse_query(raw):
+    # Sayısal hat kodunu, plakanın içindeki rakamlardan ve durak ID'sinden ayır.
+    text = fold(raw).strip()
+    plate_match = re.search(r"(?<![A-Z0-9])16\s*[A-Z]{1,3}\s*[0-9]{2,5}(?![A-Z0-9])", text)
+    stop_match = re.search(r"\b(?:DURAK(?:\s*(?:ID|NO|NUMARASI))?\s*[:#]?\s*)([0-9]{1,8})\b", text)
+    stop_id = stop_match.group(1) if stop_match else None
+    if plate_match:
+        return {"kind":"plate", "value":plate_key(plate_match.group()), "stop_id":stop_id}
+    if stop_id:
+        text = text[:stop_match.start()] + ' ' + text[stop_match.end():]
+    for c in SPECIAL_ROUTES:
+        if re.search(r"(?<![A-Z0-9])"+re.escape(fold(c))+r"(?![A-Z0-9])", text):
+            return {"kind":"route", "value":c, "stop_id":stop_id}
+    found = []
+    for token in re.findall(r"(?<![A-Z0-9])(?:[A-Z]+\s*/\s*\d+[A-Z0-9]*|\d+\s*/\s*[A-Z]+[A-Z0-9]*|[A-Z]*\d+[A-Z0-9]*)(?![A-Z0-9])", text):
+        code = route_code(token)
+        if code in scan_order() and code not in found:
+            found.append(code)
+    if len(found)>1:
+        return {"kind":"compare", "value":found[:4], "stop_id":stop_id}
+    if found:
+        return {"kind":"route", "value":found[0], "stop_id":stop_id}
+    if stop_id:
+        return {"kind":"stop", "value":stop_id, "stop_id":stop_id}
+    # Yalnızca tek bir kod girilmişse kayıtlı olmayan yeni hattı da dene.
+    if re.fullmatch(r"[A-Z0-9/ ]{1,14}", text) and re.search(r"\d", text):
+        return {"kind":"route", "value":route_code(text), "stop_id":None}
+    return {"kind":"unknown", "value":None, "stop_id":None}
+
+
+def show_arrivals(data, plate=None, route=None, direction=None):
+    st.markdown(f"**Hedef durak: {data.get('stopName') or data.get('stopId')}**")
+    st.caption(f"Varış verisi güncellemesi: {fmt_time(data.get('updatedAt'))}")
+    live = [v for v in data.get("arrivals", []) if isinstance(v, dict) and
+            (not plate or plate_key(v.get("plateNumber")) == plate_key(plate)) and
+            (not route or route_key(v.get("displayRouteCode")) == route_key(route)) and
+            (direction is None or str(v.get("direction")) == str(direction))]
+    if live:
+        st.dataframe(pd.DataFrame([{"Hat": v.get("displayRouteCode"), "Plaka":v.get("plateNumber"),
+            "Hedef":v.get("headSign"), "Kalan durak":v.get("remainingStops"),
+            "Tahmini dakika":v.get("minutesUntil"), "Mesafe (m)":v.get("distanceToStopM")} for v in live]),hide_index=True,use_container_width=True)
+        if plate:
+            v=live[0]
+            st.info(f"{plate}: hedef durağa {v.get('remainingStops') if v.get('remainingStops') is not None else '—'} durak, tahmini {v.get('minutesUntil') if v.get('minutesUntil') is not None else '—'} dakika, {v.get('distanceToStopM') if v.get('distanceToStopM') is not None else '—'} metre kaldı.")
+    else:
+        st.caption("Bu sorguya uyan canlı varış kaydı bulunamadı; bu durum aracın bulunmadığını kanıtlamaz.")
+    if not plate:
+        planned=[v for v in data.get("upcoming",[]) if isinstance(v,dict) and v.get("isLive") is False and (not route or route_key(v.get("displayRouteCode"))==route_key(route))]
+        if planned:
+            with st.expander("Planlı seferler (canlı araç verisi değildir)"):
+                st.dataframe(pd.DataFrame([{"Hat":v.get("displayRouteCode"),"Hedef":v.get("headSign"),"Saat":v.get("arrivalTime") or "—","Yarın ilk":v.get("yarinIlk") or "—"} for v in planned]),hide_index=True,use_container_width=True)
+
+
+def vehicle_detail(bus, store, target_id=None, raw=""):
+    st.subheader(bus['plaka'])
+    a,b,c,d = st.columns(4)
+    metric(a, 'HAT', bus['hatkodu'] or '—')
+    metric(b, 'HIZ', '—')
+    metric(c, 'ANLIK YOLCU', '—')
+    metric(d, 'GÜNLÜK YOLCU', '—')
+    st.caption(f"Yön: {bus.get('yon')} | Liste zamanı: {fmt_time(bus.get('kaynakZamani'))} | GPS ölçüm zamanı API'de yok")
+    lat,lon=bus['enlem'],bus['boylam']
+    data={}
+    current,next_stop,remaining=None,None,None
+    try:
+        data=route_stops(bus['hatkodu'],bus['direction'],store)
+        current,next_stop,remaining=associated_stops(bus,data)
+    except ApiError as e:
+        st.caption(f"Durak/güzergâh verisi alınamadı: {e}")
+    st.info(f"Akıllı asistan: {bus['plaka']} plakalı araç {bus['hatkodu']} hattında {bus.get('yon','')} yönünde listeleniyor." + (f" İlişkili durak: {current['stopName']}." if current else ""))
+    if current:
+        st.markdown(f"**API ile ilişkili durak:** {current.get('stopName')}")
+        if next_stop:
+            st.markdown(f"**Güzergâhta bunu izleyen durak:** {next_stop.get('stopName')}")
+        st.caption(f"İlişkili duraktan sonra listelenen durak sayısı: {remaining}. stopId'nin son geçilen mi yaklaşılacak durak mı olduğu doğrulanmadı.")
+    else:
+        st.caption(f"İlişkili durak eşleştirilemedi (ID: {bus.get('stopId') or '—'}).")
+    stops=ordered_stops(data)
+    # Açıkça adı yazılan durak, yalnızca tek bir eşleşme varsa hedef olur.
+    matches=[x for x in stops if len(fold(x.get('stopName','')))>=4 and fold(x.get('stopName') or '') in fold(raw)]
+    if not target_id and len(matches)==1:
+        target_id=str(matches[0]['stopId'])
+    if target_id:
+        try:
+            show_arrivals(stop_arrivals(target_id,store),plate=bus['plaka'],route=bus['hatkodu'],direction=bus['direction'])
+        except ApiError as e:
+            st.warning(str(e))
+    elif stops:
+        options={f"{x['seq']} • {x.get('stopName','—')} ({x['stopId']})":str(x['stopId']) for x in stops}
+        choice=st.selectbox("Varış süresi için hedef durak",["Seçiniz"]+list(options), key=f"target_{plate_key(bus['plaka'])}")
+        if choice in options:
+            try:
+                show_arrivals(stop_arrivals(options[choice],store),plate=bus['plaka'],route=bus['hatkodu'],direction=bus['direction'])
+            except ApiError as e:
+                st.warning(str(e))
+    a,b=st.columns(2)
+    a.link_button('Google Haritalar',f'https://www.google.com/maps?q={lat},{lon}')
+    b.link_button('Yandex Haritalar',f'https://yandex.com.tr/harita/?text={lat},{lon}')
+    m=folium.Map(location=[lat,lon],zoom_start=15)
+    path=[p for xy in data.get('path',[]) if isinstance(xy,(list,tuple)) and len(xy)==2 and (p:=coords(*xy))]
+    if len(path)>1:
+        folium.PolyLine(path,color='#0d9488',weight=4).add_to(m)
+    for x in stops:
+        p=coords(x.get('lat'),x.get('lng'))
+        if p:
+            folium.CircleMarker(p,radius=4,tooltip=escape(str(x.get('stopName',''))),color='#0d9488').add_to(m)
+    folium.Marker([lat,lon],tooltip=escape(bus['plaka']),icon=folium.Icon(color='red',icon='bus',prefix='fa')).add_to(m)
+    st_folium(m,width=700,height=350,key='vehicle_map',returned_objects=[])
+    if stops:
+        with st.expander('Sıralı duraklar'):
+            st.dataframe(pd.DataFrame([{'Sıra':x['seq'],'Durak':x.get('stopName'),'ID':x['stopId']} for x in stops]),hide_index=True,use_container_width=True)
+
+
 def alternative_ui():
     st.title("🚌 Cntooturk Takip Sistemi")
-    st.caption("Otobüs Nerede • Tek arama • Hızlı tarama • 60 sn önbellek")
-    st.caption("Yolcu ve hız verisi mevcut değil. Özel hat adlarının API desteği henüz doğrulanmadı.")
-    with st.form("unified_search"):
-        query = st.text_input("Hat numarası veya plaka", placeholder="B/3, B/12, 131, 16M10171, SERVİS DIŞI")
-        go = st.form_submit_button("SORGULA", type="primary")
+    st.caption("Otobüs Nerede • Akıllı ulaşım asistanı • Tek arama")
+    st.caption("Ücretsiz kural tabanlı doğal dil sorgulaması; üretken yapay zekâ değildir. Hız ve yolcu verileri yayınlanmıyor.")
+    with st.form('unified_search'):
+        query=st.text_input('Hat, plaka veya ulaşım sorusu',placeholder='B/12 kaç araç var? | 16M10171 nerede? | durak 3058')
+        go=st.form_submit_button('SORGULA',type='primary')
+    store=shared_state()
     if go:
-        st.session_state.pop("unified_result", None)
-        st.session_state.pop("unified_selected", None)
-        raw = query.strip()
-        if not raw:
-            st.warning("Hat numarası veya plaka girin.")
+        st.session_state.pop('unified_result',None)
+        st.session_state.pop('unified_selected',None)
+        parsed=parse_query(query)
+        kind,value=parsed['kind'],parsed['value']
+        if kind=='unknown':
+            st.warning('Örnek: B/12, 16M10171 nerede, B/12 ile B/38 karşılaştır, durak 3058.')
             return
-        store = shared_state()
-        progress = st.progress(0.0)
-        status = st.empty()
-        def update(n, total, code):
-            progress.progress(min(1.0, n / max(1, total)))
-            status.caption(f"{n}/{total} yön sorgusu tamamlandı • {code}")
-        if is_plate(raw):
-            results, errors, found, halt, count = find_plate(raw, store, update)
-            st.session_state.unified_result = {"kind":"plate", "query":raw,"rows":[found] if found else [],"errors":errors,"halt":halt,"count":count}
+        progress=st.progress(0.0)
+        status=st.empty()
+        def update(n,total,code):
+            progress.progress(min(1.0,n/max(1,total)))
+            status.caption(f'{n}/{total} yön sorgusu tamamlandı • {code}')
+        result={'kind':kind,'query':value,'raw':query,'target_id':parsed['stop_id'],'rows':[],'errors':[],'halt':None}
+        if kind=='plate':
+            _,errors,found,halt,count=find_plate(value,store,update)
+            result.update(rows=[found] if found else [],errors=errors,halt=halt,count=count)
+        elif kind in ('route','compare'):
+            codes=value if kind=='compare' else [value]
+            results,errors,_,halt,count=run_queries([(c,d) for c in codes for d in (0,1)],store,update=update)
+            result.update(rows=unique([v for rr in results.values() for v in rr]),errors=errors,halt=halt,count=count,groups=results)
         else:
-            code = route_code(raw)
-            if code not in SPECIAL_ROUTES and not re.fullmatch(r"[0-9A-ZİÇĞÖŞÜ]{1,12}", code):
-                st.error("Geçerli hat numarası girin.")
-                return
-            results, errors, _, halt, count = run_queries([(code, 0), (code, 1)], store, update=update)
-            st.session_state.unified_result = {"kind":"route","query":code,"rows":unique([v for rows in results.values() for v in rows]),"errors":errors,"halt":halt,"count":count,"directions":{d:len(rows) for (c,d),rows in results.items()}}
-        progress.empty()
-        status.empty()
-    result = st.session_state.get("unified_result")
+            try:
+                result['stop']=stop_arrivals(value,store)
+            except ApiError as e:
+                result['errors']=[str(e)]
+        progress.empty(); status.empty()
+        st.session_state.unified_result=result
+    result=st.session_state.get('unified_result')
     if not result:
         return
-    rows = result["rows"]
-    if result["halt"]:
-        st.warning(result["halt"])
-    if result["errors"]:
-        with st.expander(f"Başarısız yön sorguları ({len(result['errors'])})"):
-            st.text("\n".join(result["errors"]))
-    if result["kind"] == "plate":
+    rows=result['rows']; kind=result['kind']; code=result['query']
+    if result['halt']:
+        st.warning(result['halt'])
+    if result['errors']:
+        with st.expander(f"Başarısız sorgular ({len(result['errors'])})",expanded=not rows):
+            st.text('\n'.join(result['errors']))
+    if kind=='stop':
+        if 'stop' in result:
+            show_arrivals(result['stop'])
+        return
+    if kind=='plate':
         if rows:
-            v = rows[0]
-            st.success(f"{v['plaka']} bulundu — {v['hatkodu']} | {v['yon']}")
-            st.caption("İlk eşleşme; GPS güncelleme zamanı sağlayıcıdan alınmıyor.")
-            vehicle_detail(v)
-        elif result["errors"] or result["halt"]:
-            st.warning("Başarılı sorgularda araç bulunamadı. Eksik sorgular nedeniyle kesin sonuç verilemez.")
+            vehicle_detail(rows[0],store,result['target_id'],result['raw'])
         else:
-            st.warning("Taranan kayıtlı hatlarda plaka bulunamadı. Araç konumu yayınlanmıyor olabilir.")
+            st.warning('Plaka başarılı sorgularda bulunamadı.' + (' Eksik sorgular nedeniyle sonuç kesin değil.' if result['errors'] or result['halt'] else ' Araç konumu yayınlanmıyor olabilir.'))
         return
-    code = result["query"]
-    st.subheader(f"Hat: {code}")
-    a,b = st.columns(2)
-    metric(a,"LİSTELENEN ARAÇ",len(rows) if result["directions"] else "—")
-    metric(b,"TOPLAM YOLCU","—")
-    ds = result["directions"]
-    st.caption(f"Gidiş: {ds.get(0,'—')} | Dönüş: {ds.get(1,'—')} | Tekil plaka sayısı")
-    if code in SPECIAL_ROUTES and result["errors"]:
-        st.warning("Bu özel hat adı sağlayıcının API'sinde farklı kodla tanımlanmış veya hiç yayınlanmıyor olabilir.")
+    groups=result['groups']
+    codes=code if kind=='compare' else [code]
+    stats=[]
+    for c in codes:
+        ds={d:groups[(c,d)] for d in (0,1) if (c,d) in groups}
+        stats.append({'Hat':c,'Gidiş':len(ds[0]) if 0 in ds else '—','Dönüş':len(ds[1]) if 1 in ds else '—','Tekil listelenen araç':len(unique([v for rr in ds.values() for v in rr])) if ds else '—','Kapsam':'Tam' if len(ds)==2 else 'Eksik'})
+    st.markdown('**Akıllı asistan — hat sonuçları**')
+    st.dataframe(pd.DataFrame(stats),hide_index=True,use_container_width=True)
+    if kind=='route' and stats[0]['Kapsam']=='Tam':
+        st.info(f"{code} hattında iki yönde toplam {stats[0]['Tekil listelenen araç']} tekil araç listeleniyor.")
+    if result['target_id']:
+        try:
+            show_arrivals(stop_arrivals(result['target_id'],store),route=code if kind=='route' else None)
+        except ApiError as e:
+            st.warning(str(e))
     if not rows:
-        st.warning("Araç bulunamadı." if not result["errors"] and not result["halt"] else "Tam araç listesi alınamadı.")
+        st.warning('Araç bulunamadı.' if not result['errors'] and not result['halt'] else 'Tam araç listesi alınamadı.')
         return
-    st.dataframe(pd.DataFrame([{"Plaka":v["plaka"],"Yön":v["yon"],"Durak ID":v.get("stopId"),"Hız":"—","Yolcu":"—"} for v in rows]),hide_index=True,use_container_width=True)
-    selected = st.selectbox("Haritada gösterilecek araç", [v["plaka"] for v in rows], key="unified_selected")
-    vehicle_detail(next(v for v in rows if v["plaka"] == selected))
+    # Durak verisi yalnızca görüntülenen hatlar için ve uzun önbellekle alınır.
+    details={}
+    for c,d in groups:
+        if groups[(c,d)]:
+            try:
+                details[(c,d)]=route_stops(c,d,store)
+            except ApiError:
+                pass
+    table=[]
+    for v in rows:
+        current,nxt,_=associated_stops(v,details.get((v['hatkodu'],v['direction']),{}))
+        table.append({'Plaka':v['plaka'],'Hat':v['hatkodu'],'Yön':v['yon'],'İlişkili durak':current.get('stopName') if current else '—','Sıradaki listelenen durak':nxt.get('stopName') if nxt else '—'})
+    st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True)
+    st.caption('Durak sırası API verisidir; aracın durağı geçip geçmediği kesin değildir.')
+    selected=st.selectbox('Detay ve harita için araç',[v['plaka'] for v in rows],key='unified_selected')
+    vehicle_detail(next(v for v in rows if v['plaka']==selected),store,result['target_id'],result['raw'])
 
 # Tek veri kaynağı: Otobüs Nerede. Yetki yoksa başka sunucuya istek atılmaz.
 try:
