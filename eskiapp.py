@@ -342,8 +342,11 @@ def plaka_duzenle(plaka_ham):
 if st.sidebar.button("API Baglanti Testi"):
     try:
         test = requests.get(
-           "https://www.google.com/",
-            timeout=15
+    "https://otobusnerede.com/api/routes/B16A/buses",
+    params={"direction": 0},
+    headers={"x-kentkart-region": "116"},
+    timeout=15
+)
         )
         st.sidebar.write(f"HTTP KODU: {test.status_code}")
         print(f"YENI API HTTP KODU: {test.status_code}", flush=True)
