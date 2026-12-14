@@ -302,7 +302,7 @@ def provider_request(path, params, store):
         local = store["local"]
         if not hasattr(local, "session"):
             local.session = requests.Session()
-            local.session.headers.update({"x-kentkart-region": "116", "Accept": "application/json"})
+            local.session.headers.update({"x-kentkart-region": "116", "x-aots-lang": "tr", "Accept": "application/json"})
         r = local.session.get(
             "https://otobusnerede.com/api/" + path,
             params=params, timeout=(5, 10),
@@ -436,7 +436,7 @@ def find_plate(plate, store, update):
         keys = [last, (last[0], 1-last[1])] + keys
     return run_queries(keys, store, target, update)
 
-def detail_json(path, params, store, ttl):
+def detail_json(path, params, store, ttl, allow_list=False):
     key = (path, tuple(sorted(params.items())))
     with store["lock"]:
         cached = store["details"].get(key)
@@ -446,8 +446,8 @@ def detail_json(path, params, store, ttl):
         r = provider_request(path, params, store)
         r.raise_for_status()
         data = r.json()
-        if not isinstance(data, dict):
-            raise ApiError("Beklenmeyen detay yanıtı.")
+        if not isinstance(data, dict) and not (allow_list and isinstance(data, list)):
+            raise ApiError(f"Beklenmeyen detay yanıtı: {type(data).__name__}.")
         with store["lock"]:
             store["details"][key] = (time.monotonic(), data)
         return data
@@ -464,13 +464,59 @@ def route_stops(code, direction, store):
     return data
 
 
+def normalize_stop_response(raw, stop_id):
+    # /lines yanıtları: doğrulanmış arrivals/upcoming biçimi ve güvenli
+    # alternatifler. Bilinmeyen alanlara varış tahmini atfedilmez.
+    requested = str(stop_id)
+    data = raw
+    if isinstance(raw, dict):
+        if raw.get('success') is False or raw.get('error'):
+            raise ApiError('Durak API hata yanıtı döndürdü. Alanlar: ' + ', '.join(map(str, raw.keys()))[:250])
+        for key in ('result', 'data'):
+            if not any(k in raw for k in ('arrivals', 'upcoming', 'lines', 'routes')) and isinstance(raw.get(key), (dict, list)):
+                data = raw[key]
+                break
+    if isinstance(data, list):
+        data = {'lines': data}
+    if not isinstance(data, dict):
+        raise ApiError('Durak API yanıt tipi: ' + type(data).__name__)
+    meta = data.get('stop') if isinstance(data.get('stop'), dict) else {}
+    outer = raw if isinstance(raw, dict) else {}
+    ids = [x for x in (outer.get('stopId'), data.get('stopId'), meta.get('stopId'), meta.get('id')) if x is not None and x != '']
+    if any(str(x).lstrip('0') != requested.lstrip('0') for x in ids):
+        raise ApiError(f'Durak kimliği uyuşmuyor. İstenen: {requested}, dönen: {ids}. Yanlış durak gösterilmedi.')
+    arrays = {k: data[k] for k in ('arrivals', 'upcoming', 'lines', 'routes') if isinstance(data.get(k), list)}
+    if not arrays:
+        raise ApiError('Durak API HTTP 200 ancak beklenen liste yok. Yanıt alanları: ' + (', '.join(map(str, data.keys()))[:300] or '(boş nesne)'))
+    for key in ('arrivals', 'upcoming', 'lines', 'routes'):
+        if key in data and data[key] is not None and not isinstance(data[key], list):
+            raise ApiError(f'Durak yanıtındaki {key} alanı liste değil: {type(data[key]).__name__}.')
+    lines = []
+    for group in ('lines', 'routes'):
+        for item in arrays.get(group, []):
+            if isinstance(item, dict):
+                code = item.get('displayRouteCode') or item.get('routeCode') or item.get('lineCode') or item.get('shortTitle')
+                if code:
+                    lines.append({'displayRouteCode': str(code), 'headSign': item.get('headSign') or item.get('destination'), 'direction': item.get('direction')})
+            elif isinstance(item, str) and item.strip():
+                lines.append({'displayRouteCode': item.strip()})
+    if not ('arrivals' in arrays or 'upcoming' in arrays) and not lines and any(arrays.values()):
+        sample = next((v for vals in arrays.values() for v in vals if isinstance(v, dict)), {})
+        raise ApiError('Durak hat listesi tanınamadı. Kayıt alanları: ' + (', '.join(map(str, sample.keys()))[:250] or '(bilinmiyor)'))
+    return {**data, 'stopId': ids[0] if ids else requested,
+            'stopName': data.get('stopName') or meta.get('stopName') or meta.get('name') or outer.get('stopName'),
+            'updatedAt': data.get('updatedAt') or outer.get('updatedAt'),
+            'arrivals': arrays.get('arrivals', []), 'upcoming': arrays.get('upcoming', []),
+            '_listed_lines': lines, '_id_verified': bool(ids),
+            '_has_arrivals': 'arrivals' in arrays, '_has_upcoming': 'upcoming' in arrays,
+            '_response_fields': ', '.join(map(str, data.keys()))[:300]}
+
+
 def stop_arrivals(stop_id, store):
     if not re.fullmatch(r"[0-9]+", str(stop_id)):
         raise ApiError("Geçersiz durak kimliği.")
-    data = detail_json("stops/" + quote(str(stop_id), safe="") + "/lines", {}, store, CACHE_TTL)
-    if str(data.get("stopId")) != str(stop_id) or not isinstance(data.get("arrivals"), list):
-        raise ApiError("Durak yanıtı doğrulanamadı.")
-    return data
+    data = detail_json("stops/" + quote(str(stop_id), safe="") + "/lines", {}, store, CACHE_TTL, allow_list=True)
+    return normalize_stop_response(data, stop_id)
 
 
 def ordered_stops(data):
@@ -567,10 +613,19 @@ def show_arrivals(data, plate=None, route=None, direction=None):
     st.caption(f"Durak ID: {data.get('stopId')} • Sağlayıcı güncellemesi: {fmt_time(data.get('updatedAt'))} • Süreler tahminidir.")
     live = arrival_records(data)
     planned = [v for v in data.get('upcoming',[]) if isinstance(v,dict) and v.get('isLive') is False]
-    routes = {route_key(v.get('displayRouteCode')) for v in live + planned if v.get('displayRouteCode')}
+    listed = data.get('_listed_lines', [])
+    routes = {route_key(v.get('displayRouteCode')) for v in live + planned + listed if v.get('displayRouteCode')}
+    if not data.get('_id_verified', True):
+        st.caption('Yanıtta durak kimliği yok; gösterim istenen durak URL’sine dayanıyor.')
+    if not data.get('_has_arrivals', True):
+        st.warning('Bu yanıtta canlı varış listesi yok. Kalan durak ve dakika bilgisi doğrulanamadı.')
+    if not data.get('_has_upcoming', True):
+        st.caption('Tarifeli sefer listesi bu yanıtta yayınlanmıyor.')
+    with st.expander('Durak API teşhis bilgisi'):
+        st.text(f"HTTP 200 · /api/stops/{data.get('stopId')}/lines\nYanıt alanları: {data.get('_response_fields', '—')}")
     a,b,c = st.columns(3)
     a.metric('Listelenen hat',len(routes))
-    b.metric('Canlı varış kaydı',len(live))
+    b.metric('Canlı varış kaydı',len(live) if data.get('_has_arrivals', True) else '—')
     known = [nonnegative(v.get('minutesUntil')) for v in live]
     known = [x for x in known if x is not None]
     c.metric('En yakın canlı varış',f'{min(known):g} dk' if known else '—')
@@ -583,7 +638,7 @@ def show_arrivals(data, plate=None, route=None, direction=None):
             st.warning('Seçilen araç/hat için canlı varış kaydı yok. Aşağıda durağın tüm kayıtları gösteriliyor.')
     # One summary row per line/direction, including lines without live predictions.
     grouped={}
-    for v in live+planned:
+    for v in live+planned+listed:
         if not v.get('displayRouteCode'):
             continue
         k=(route_key(v['displayRouteCode']),str(v.get('direction')))
@@ -598,7 +653,7 @@ def show_arrivals(data, plate=None, route=None, direction=None):
     for (code,d),g in grouped.items():
         nearest=min(g['live'],key=lambda v:(nonnegative(v.get('minutesUntil')) is None,nonnegative(v.get('minutesUntil')) or 0),default=None)
         timetable=min((v for v in g['planned'] if nonnegative(v.get('minutesUntil')) is not None),key=lambda v:nonnegative(v['minutesUntil']),default=None)
-        summary.append({'Hat':g['code'],'Yön':'Gidiş' if d=='0' else 'Dönüş' if d=='1' else d,'Hedef':g['head'] or '—','Canlı araç kaydı':len(g['live']),'En yakın plaka':(nearest.get('plateNumber') or '—') if nearest else '—','Kalan durak':nonnegative(nearest.get('remainingStops')) if nearest else None,'Canlı tahmin (dk)':nonnegative(nearest.get('minutesUntil')) if nearest else None,'Tarifeli dk':nonnegative(timetable.get('minutesUntil')) if timetable else None})
+        summary.append({'Hat':g['code'],'Yön':'Gidiş' if d=='0' else 'Dönüş' if d=='1' else d,'Hedef':g['head'] or '—','Canlı araç kaydı':len(g['live']) if data.get('_has_arrivals', True) else '—','En yakın plaka':(nearest.get('plateNumber') or '—') if nearest else '—','Kalan durak':nonnegative(nearest.get('remainingStops')) if nearest else None,'Canlı tahmin (dk)':nonnegative(nearest.get('minutesUntil')) if nearest else None,'Tarifeli dk':nonnegative(timetable.get('minutesUntil')) if timetable else None})
     if summary:
         st.markdown('#### Hat bazında en yakın araç')
         st.dataframe(pd.DataFrame(summary).sort_values(['Canlı tahmin (dk)','Tarifeli dk','Hat'],na_position='last'),hide_index=True,use_container_width=True)
