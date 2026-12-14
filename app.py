@@ -4,34 +4,11 @@ import pandas as pd
 import folium
 from streamlit_folium import st_folium
 import re
-import json
+from urllib.parse import quote
 from datetime import datetime, timezone
 from html import escape
 
 st.set_page_config(page_title="Cntooturk Takip Sistemi", page_icon="🚌", layout="centered")
-API_BASE = "https://bursakart.com.tr/api/wheremybus"
-
-# Manuel, tek istekli alternatif API bağlantı testi.
-if st.sidebar.button("Otobüs Nerede API Testi"):
-    try:
-        test = requests.get(
-            "https://otobusnerede.com/api/routes/B16A/buses",
-            params={"direction": 0},
-            headers={"x-kentkart-region": "116"},
-            timeout=15,
-        )
-        st.sidebar.write(f"HTTP KODU: {test.status_code}")
-        print(f"OTOBUS NEREDE HTTP KODU: {test.status_code}", flush=True)
-        if test.status_code == 200:
-            data = test.json()
-            buses = data.get("buses", [])
-            st.sidebar.success(f"Dönen araç sayısı: {len(buses)}")
-        else:
-            st.sidebar.warning("Test isteği başarılı olmadı.")
-    except (requests.exceptions.RequestException, ValueError) as e:
-        st.sidebar.error(f"Bağlantı/yanıt hatası: {e}")
-        print(f"OTOBUS NEREDE TEST HATASI: {e}", flush=True)
-
 
 # --- CSS TASARIM ---
 st.markdown("""
@@ -225,26 +202,8 @@ DOGU_MIKROBUS_HATLARI = ["19D", "24D", "27A", "28A"]
 
 
 
-# Yeni BursaKart API: yalnız normal HTTPS GET istekleri.
-# HAR içindeki çerezler, güvenlik tokenları ve doğrulama bilgileri kullanılmaz.
 class ApiError(Exception):
     pass
-
-def api_get(path):
-    try:
-        r = requests.get(API_BASE + path, headers={"Accept": "application/json"}, timeout=(8, 15))
-        r.raise_for_status()
-        data = r.json()
-        if not isinstance(data, dict):
-            raise ApiError("Beklenmeyen API yanıtı.")
-        if data.get("statusCode", 200) != 200:
-            raise ApiError(f"API durum kodu: {data['statusCode']}")
-        return data
-    except requests.exceptions.HTTPError as e:
-        code = e.response.status_code if e.response is not None else "?"
-        raise ApiError(f"HTTP {code}: BursaKart isteği kabul etmedi veya servis kullanılamıyor.") from e
-    except (requests.exceptions.RequestException, ValueError) as e:
-        raise ApiError(f"BursaKart bağlantısı/yanıtı: {type(e).__name__}: {e}") from e
 
 def norm(value):
     return re.sub(r"[^0-9A-ZİÇĞÖŞÜ]", "", str(value or "").replace("i", "İ").replace("ı", "I").upper())
@@ -264,41 +223,6 @@ def coords(lat, lon):
         pass
     return None
 
-def parse_overview(data):
-    if data.get("ready") is False or not isinstance(data.get("vehicles"), list):
-        raise ApiError("Genel araç verisi hazır değil veya yanıt formatı değişmiş.")
-    rows = []
-    for v in data["vehicles"]:
-        p = coords(v.get("lat"), v.get("lon"))
-        if not p or not v.get("plate"):
-            continue
-        rows.append(dict(plaka=str(v["plate"]), hatkodu=str(v.get("routeCode") or ""),
-                         enlem=p[0], boylam=p[1], hiz=None, gunlukYolcu=None,
-                         seferYolcu=None, yon=None, editDate=None,
-                         kaynakZamani=data.get("generatedUtc"), vehicleId=v.get("key")))
-    return rows
-
-def parse_details(data):
-    values = data.get("result", {}).get("routeVehicles")
-    if not isinstance(values, list):
-        raise ApiError("Araç detay yanıtı beklenen formatta değil.")
-    rows = []
-    for v in values:
-        try:
-            geo = v.get("geom")
-            geo = json.loads(geo) if isinstance(geo, str) else geo
-            lon, lat = geo["coordinates"][:2]
-        except (ValueError, TypeError, KeyError, IndexError):
-            continue
-        p = coords(lat, lon)
-        if not p or not v.get("licencePlate"):
-            continue
-        rows.append(dict(plaka=str(v["licencePlate"]), hatkodu=str(v.get("routeCode") or ""),
-                         enlem=p[0], boylam=p[1], hiz=v.get("speed"), gunlukYolcu=None,
-                         seferYolcu=None, yon=v.get("directionTypeTitle"), editDate=v.get("editDate"),
-                         kaynakZamani=None, vehicleId=v.get("vehicleId")))
-    return rows
-
 def unique(rows):
     out = {}
     for row in rows:
@@ -306,43 +230,6 @@ def unique(rows):
         if key not in out or str(row.get('editDate') or '') > str(out[key].get('editDate') or ''):
             out[key] = row
     return sorted(out.values(), key=lambda x: plate_key(x['plaka']))
-
-@st.cache_data(ttl=30, show_spinner=False)
-def overview():
-    return unique(parse_overview(api_get("/overview/vehicles")))
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def routes():
-    data = api_get("/routes").get("result", {}).get("routes")
-    if not isinstance(data, list):
-        raise ApiError("Hat listesi alınamadı.")
-    return data
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def variants(route_id):
-    data = api_get(f"/variants/{int(route_id)}").get("result", {}).get("route")
-    if not isinstance(data, list):
-        raise ApiError("Güzergâh listesi alınamadı.")
-    return [v for route in data for v in route.get("routeVariants", [])]
-
-@st.cache_data(ttl=30, show_spinner=False)
-def variant_vehicles(variant_id):
-    return parse_details(api_get(f"/vehicles/{int(variant_id)}"))
-
-def route_detail(code):
-    matches = [r for r in routes() if norm(r.get('routeCode')) == norm(code)]
-    if not matches:
-        return [], ["Hat, resmî hat listesinde bulunamadı."]
-    result, errors = [], []
-    for route in matches:
-        for variant in variants(route['id']):
-            try:
-                result.extend(variant_vehicles(variant['id']))
-            except ApiError as e:
-                errors.append(str(e))
-                # Sunucu reddi/yoğunluğunda diğer varyantlara istek yağdırma.
-                return unique(result), errors
-    return unique(result), errors
 
 def fmt_time(value):
     if not value:
@@ -394,133 +281,91 @@ def vehicle_detail(bus):
     folium.Marker([lat,lon], tooltip=escape(bus['plaka']), icon=folium.Icon(color='red', icon='bus', prefix='fa')).add_to(m)
     st_folium(m, width=700, height=350, key='vehicle_map')
 
-# Eski hat grupları korunmuştur; yolcu karşılaştırmaları veri yokken hesaplanmaz.
-GROUPS = [(['6F', '6FD'], '6F & 6FD'), (['B32', 'B32A'], 'B32 & B32A'), (['1T', '1TG', '1TK'], '1T & 1TG & 1TK'), (['B39', 'B39K'], 'B39 & B39K'), (['B31', 'B31A'], 'B31 & B31A'), (['B35K1', 'B35K2'], 'B35K1 & B35K2'), (['B3', 'B3K'], 'B3 & B3K'), (['B33A', 'B33K'], 'B33A & B33K'), (['H3', 'H3B', 'H3D'], 'H3 & H3B & H3D'), (['B20A', 'B20C'], 'B20A & B20C'), (['14L2', '14L3'], '14L2 & 14L3'), (['B36', 'B36M'], 'B36 & B36M'), (['B25', 'B25Y'], 'B25 & B25Y')]
-
-def fleet_table(snapshot, codes, merge=False):
-    count = {norm(code): set() for code in codes}
-    for bus in snapshot:
-        k = norm(bus['hatkodu'])
-        if k in count:
-            count[k].add(plate_key(bus['plaka']))
-    out = []
-    hidden = set()
-    if merge:
-        for parts,label in GROUPS:
-            keys = [norm(p) for p in parts if norm(p) in count]
-            if not keys:
+# Alternatif sağlayıcı: yalnız açıkça yetkilendirilmiş kullanım için.
+# Varsayılan kapalıdır; kimlik, çerez veya erişim kontrolü taklidi yapılmaz.
+@st.cache_data(ttl=60, show_spinner=False)
+def alternative_direction(code, direction):
+    try:
+        r = requests.get(
+            "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
+            params={"direction": direction},
+            headers={"x-kentkart-region": "116", "Accept": "application/json"},
+            timeout=(8, 15),
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict) or not isinstance(data.get("buses"), list):
+            raise ApiError("Beklenmeyen alternatif API yanıtı.")
+        if data["buses"] and not any(isinstance(v, dict) and v.get("plateNumber") and coords(v.get("lat"),v.get("lng")) for v in data["buses"]):
+            raise ApiError("Yanıtta geçerli plaka ve konum bulunamadı.")
+        rows = []
+        for v in data["buses"]:
+            if not isinstance(v, dict):
                 continue
-            total = set().union(*(count[k] for k in keys))
-            out.append({'Hat':label,'Aktif araç':len(total),'Yolcu':'—'})
-            for part in parts:
-                if norm(part) in count:
-                    out.append({'Hat':'↳ '+part,'Aktif araç':len(count[norm(part)]),'Yolcu':'—'})
-                    hidden.add(norm(part))
-    out.extend({'Hat':code,'Aktif araç':len(count[norm(code)]),'Yolcu':'—'} for code in codes if norm(code) not in hidden)
-    total = len(set().union(*count.values())) if count else 0
-    return total,out
+            p = coords(v.get("lat"), v.get("lng"))
+            if not p or not v.get("plateNumber"):
+                continue
+            rows.append(dict(plaka=str(v["plateNumber"]), hatkodu=code,
+                             enlem=p[0], boylam=p[1], hiz=None, gunlukYolcu=None,
+                             seferYolcu=None, yon="Gidiş" if direction == 0 else "Dönüş",
+                             editDate=None, kaynakZamani=None, vehicleId=v.get("busId"),
+                             stopId=v.get("stopId")))
+        return rows
+    except requests.exceptions.HTTPError as e:
+        status = e.response.status_code if e.response is not None else "?"
+        raise ApiError(f"Alternatif sağlayıcı HTTP {status}: sorgu durduruldu.") from e
+    except (requests.exceptions.RequestException, ValueError) as e:
+        raise ApiError(f"Alternatif sağlayıcı bağlantı/yanıt hatası: {type(e).__name__}") from e
 
-# --- ARAYÜZ ---
-st.title('🚌 Cntooturk Takip Sistemi')
-st.caption('Yeni BursaKart API | 30 sn veri önbelleği | İstek üzerine güncelleme')
-st.info('Yeni API yolcu sayısı sunmuyor. — işareti veri yok anlamındadır, sıfır değildir.')
-st.link_button('Resmî BursaKart araç takip sayfası', 'https://bursakart.com.tr/wheremybus')
-if 'query' not in st.session_state:
-    st.session_state.query = ''
-if 'selected_bus' not in st.session_state:
-    st.session_state.selected_bus = None
-if 'fleet_snapshot' not in st.session_state:
-    st.session_state.fleet_snapshot = None
 
-live, fleet = st.tabs(['📍 CANLI TAKİP','📊 ÖHO HAT VERİLERİ'])
-with live:
-    with st.form('search_form'):
-        a,b = st.columns([3,1])
-        q = a.text_input('Hat veya plaka', placeholder='B/38, 6/E, B12, 16 M 10076')
-        submit = b.form_submit_button('SORGULA', type='primary')
-    if submit:
-        st.session_state.query = q.strip()
-        st.session_state.selected_bus = None
-    refresh = st.button('🔄 Sorguyu güncelle')
-    if refresh:
-        # TTL nedeniyle 30 saniye içinde gereksiz yeni istek gönderilmez.
-        st.session_state.selected_bus = st.session_state.selected_bus
-    selected = st.session_state.selected_bus
-    query = selected['plaka'] if selected else st.session_state.query
-    if selected and st.button('⬅️ Listeye dön'):
-        st.session_state.selected_bus = None
-        st.rerun()
-    if query:
-        try:
-            with st.spinner('BursaKart verileri alınıyor...'):
-                plate_search = bool(selected) or is_plate(query)
-                if plate_search:
-                    rows = [v for v in overview() if plate_key(v['plaka']) == plate_key(query)]
-                    if rows and rows[0]['hatkodu']:
-                        try:
-                            details, errors = route_detail(rows[0]['hatkodu'])
-                            match = next((v for v in details if plate_key(v['plaka']) == plate_key(query)), None)
-                            if match:
-                                rows = [match]
-                            if errors:
-                                st.warning('Araç detayları kısmen alınamadı; genel konum gösteriliyor.')
-                        except ApiError:
-                            st.warning('Hız/yön bilgisi alınamadı; genel konum gösteriliyor.')
-                    if rows:
-                        vehicle_detail(rows[0])
-                    else:
-                        st.warning('Plaka mevcut genel araç listesinde bulunamadı; servis dışı araçlar listelenmeyebilir.')
-                elif norm(query) in ('0','3','SERVİSDIŞI','HATSEÇİLMEMİŞ'):
-                    st.warning('Yeni API servis dışı araçları güvenilir şekilde ayrı listelemiyor.')
-                else:
-                    # Hız için hat detayları; başarısız olursa yalnız genel konum verisi.
-                    errors = []
-                    try:
-                        rows, errors = route_detail(query)
-                    except ApiError as e:
-                        rows, errors = [], [str(e)]
-                    if errors or not rows:
-                        try:
-                            general = [v for v in overview() if norm(v['hatkodu']) == norm(query)]
-                            existing = {plate_key(v['plaka']) for v in rows}
-                            rows = unique(rows + [v for v in general if plate_key(v['plaka']) not in existing])
-                            if errors:
-                                st.warning('Hat detayları tam alınamadı; genel araç listesi de kontrol edildi.')
-                        except ApiError as e:
-                            if not rows:
-                                raise ApiError('Hat ve genel liste alınamadı. ' + str(e)) from e
-                            st.warning('Kısmi sonuç: bazı güzergâhlar alınamadı.')
-                    st.subheader(f'Hat: {query.upper()}')
-                    a,b = st.columns(2)
-                    metric(a,'TOPLAM YOLCU','—')
-                    metric(b,'LİSTELENEN ARAÇ',len(rows))
-                    if rows:
-                        vehicle_table(rows)
-                    else:
-                        st.warning('Başarılı yanıtta bu hat için listelenen araç bulunamadı.')
-        except ApiError as e:
-            print(f'API HATASI: {e}', flush=True)
-            show_error(e)
-
-with fleet:
-    st.subheader('ÖHO Filo Verileri')
-    st.caption('Batı ve Doğu hatları tek genel araç listesi üzerinden hesaplanır. Yolcu verisi mevcut değil.')
-    if st.button('🔄 Tüm Verileri Yükle / Güncelle', type='primary', use_container_width=True):
-        try:
-            st.session_state.fleet_snapshot = overview()
-            st.session_state.fleet_time = datetime.now(timezone.utc).isoformat()
-        except ApiError as e:
-            st.session_state.fleet_snapshot = None
-            show_error(e)
-    snapshot = st.session_state.fleet_snapshot
-    if snapshot is not None:
-        bat,total_b = fleet_table(snapshot,OHO_BATI,True)
-        dog,total_d = fleet_table(snapshot,OHO_DOGU)
+def alternative_ui():
+    st.title("🚌 Cntooturk Takip Sistemi")
+    st.caption("Veri kaynağı: Otobüs Nerede | 60 sn önbellek | Manuel sorgu")
+    st.info("Yolcu ve hız verisi sunulmuyor. Plaka filtresi yalnız seçilen hattaki araçlara uygulanır. Genel filo taraması bu kaynakta kapalıdır.")
+    with st.form("alternate_route_form"):
+        code = st.text_input("Hat numarası", placeholder="B16A, B/38, 6/E")
+        plate = st.text_input("Plaka filtresi (isteğe bağlı)")
+        go = st.form_submit_button("SORGULA", type="primary")
+    if go:
+        st.session_state.alt_result = None
+        code = norm(code)
+        if not code or not re.fullmatch(r"[0-9A-ZİÇĞÖŞÜ]{1,12}", code):
+            st.error("Geçerli hat numarası girin.")
+        else:
+            try:
+                with st.spinner("Hat araçları alınıyor..."):
+                    first = alternative_direction(code, 0)
+                    second = alternative_direction(code, 1)
+                st.session_state.alt_result = (code, unique(first + second), plate, datetime.now(timezone.utc).isoformat(), len(first), len(second))
+            except ApiError as e:
+                show_error(e)
+    result = st.session_state.get("alt_result")
+    if result is not None:
+        code, rows, plate, timestamp, n0, n1 = result
+        st.subheader(f"Hat: {code}")
         a,b = st.columns(2)
-        metric(a,'ÖHO BATI AKTİF ARAÇ',bat)
-        metric(b,'ÖHO DOĞU AKTİF ARAÇ',dog)
-        st.caption('Son başarılı sorgu: '+fmt_time(st.session_state.get('fleet_time'))+' (önbellek en fazla 30 sn)')
-        with st.expander('ÖHO BATI HATLARI', expanded=True):
-            st.dataframe(pd.DataFrame(total_b), hide_index=True, use_container_width=True)
-        with st.expander('ÖHO DOĞU HATLARI', expanded=True):
-            st.dataframe(pd.DataFrame(total_d), hide_index=True, use_container_width=True)
+        metric(a,"LİSTELENEN ARAÇ",len(rows))
+        metric(b,"TOPLAM YOLCU","—")
+        st.caption(f"Gidiş: {n0} | Dönüş: {n1} | Mükerrer plakalar toplamdan çıkarıldı.")
+        st.caption("Sorgu zamanı: " + fmt_time(timestamp) + " (yanıt 60 sn önbellekten gelebilir; GPS zamanı bilinmiyor)")
+        visible = [v for v in rows if not plate.strip() or plate_key(v["plaka"]) == plate_key(plate)]
+        if not visible:
+            st.warning("Başarılı yanıtta filtreye uygun araç bulunamadı.")
+        else:
+            st.dataframe(pd.DataFrame([{"Plaka":v["plaka"],"Yön":v["yon"],"Durak ID":v.get("stopId"),"Hız":"—","Yolcu":"—"} for v in visible]),hide_index=True,use_container_width=True)
+            selected_plate = st.selectbox("Haritada gösterilecek araç", [v["plaka"] for v in visible], key="alt_vehicle_select")
+            vehicle_detail(next(v for v in visible if v["plaka"] == selected_plate))
+
+# Tek veri kaynağı: Otobüs Nerede. Yetki yoksa başka sunucuya istek atılmaz.
+try:
+    alt_enabled = st.secrets.get("OTOBUSNEREDE_AUTHORIZED", False) is True
+except Exception:
+    alt_enabled = False
+
+if not alt_enabled:
+    st.title("🚌 Cntooturk Takip Sistemi")
+    st.caption("Veri kaynağı: Otobüs Nerede")
+    st.warning("Veri sağlayıcısının kullanım izni bekleniyor. Yetkilendirme tamamlanmadan sorgu gönderilmez.")
+    st.stop()
+
+alternative_ui()
