@@ -348,7 +348,6 @@ def plaka_duzenle(plaka_ham):
         st.sidebar.write(f"HTTP KODU: {test.status_code}")
         print(f"YENI API HTTP KODU: {test.status_code}", flush=True)
         print(f"YANIT BOYUTU: {len(test.content)}", flush=True)
-
     except Exception as e:
         st.sidebar.error(str(e))
         print(f"YENI API HATASI: {e}", flush=True)
