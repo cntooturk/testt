@@ -339,6 +339,21 @@ def plaka_duzenle(plaka_ham):
         if match: return f"{match.group(1)} {match.group(2)} {match.group(3)}"
         return p
     except: return plaka_ham
+        if st.sidebar.button("API Baglanti Testi"):
+    try:
+        test = requests.get(
+            "https://bursakart.com.tr/api/wheremybus/overview/vehicles",
+            timeout=15
+        )
+        st.sidebar.write(f"HTTP KODU: {test.status_code}")
+        print(f"YENI API HTTP KODU: {test.status_code}", flush=True)
+        print(f"YANIT BOYUTU: {len(test.content)}", flush=True)
+
+    except Exception as e:
+        st.sidebar.error(str(e))
+        print(f"YENI API HATASI: {e}", flush=True)
+
+
 def veri_cek(keyword, genis_sorgu=True):
     try:
         if genis_sorgu:
