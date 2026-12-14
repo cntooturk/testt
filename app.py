@@ -2,7 +2,7 @@
 # Sistemi yeniden açmak için True değerini False olarak değiştirin.
 import streamlit as st
 
-BAKIM_MODU = True
+BAKIM_MODU = False
 
 if BAKIM_MODU:
     st.set_page_config(
