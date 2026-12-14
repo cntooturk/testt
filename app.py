@@ -6,6 +6,7 @@ from streamlit_folium import st_folium
 import re
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from urllib.parse import quote
 from datetime import datetime, timezone
 from html import escape
@@ -208,7 +209,7 @@ def plate_key(value):
     return norm(value).replace("İ", "I")
 
 def is_plate(value):
-    return bool(re.fullmatch(r"[0-9]{2}[A-Z]{1,3}[0-9]{2,5}", plate_key(value)))
+    return bool(re.fullmatch(r"16[A-Z]{1,3}[0-9]{2,5}", plate_key(value)))
 
 def coords(lat, lon):
     try:
@@ -277,55 +278,81 @@ def vehicle_detail(bus):
     folium.Marker([lat,lon], tooltip=escape(bus['plaka']), icon=folium.Icon(color='red', icon='bus', prefix='fa')).add_to(m)
     st_folium(m, width=700, height=350, key='vehicle_map')
 
-# Tek sağlayıcı; çağrılar işlem başına seri ve hız sınırlı.
+# Tek sağlayıcı. Tüm kullanıcılar için ortak hız sınırı ve önbellek.
+# 4 eşzamanlı bağlantı, saniyede en fazla 4 yeni istek (sağlayıcının
+# resmi limiti bilinmediğinden 429/403/503 durumunda tarama durur).
+MAX_WORKERS = 4
+MIN_INTERVAL = 0.25
+CACHE_TTL = 60
+SPECIAL_ROUTES = ["SERVİS DIŞI", "GÖREVLİ", "HAT SEÇİLMEMİŞ", "HAT DIŞI"]
+
+def route_key(value):
+    return norm(value).translate(str.maketrans("İÇĞÖŞÜ", "ICGOSU"))
+
+def route_code(value):
+    key = route_key(value)
+    for c in SPECIAL_ROUTES + TUM_HATLAR + OHO_BATI + OHO_DOGU:
+        if route_key(c) == key:
+            return c
+    return norm(value)
+
 @st.cache_resource
-def request_gate():
-    return {"lock": threading.Lock(), "next": 0.0, "blocked_until": 0.0}
+def shared_state():
+    return {"lock": threading.RLock(), "next": 0.0, "blocked_until": 0.0,
+            "blocked_status": None, "cache": {}, "last": {},
+            "local": threading.local(), "slots": threading.BoundedSemaphore(MAX_WORKERS)}
 
-def provider_get(code, direction):
-    gate = request_gate()
-    with gate["lock"]:
-        if time.monotonic() < gate["blocked_until"]:
-            raise ApiError("Sağlayıcı bekleme süresi henüz dolmadı.", status=429)
-        delay = gate["next"] - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        try:
-            response = requests.get(
-                "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
-                params={"direction": direction},
-                headers={"x-kentkart-region": "116", "Accept": "application/json"},
-                timeout=(8, 15),
-            )
-            if response.status_code == 429:
+def provider_get(code, direction, store):
+    with store["slots"]:
+        # Başlangıçlar arası mesafe; ağ beklerken diğer istekler de çalışabilir.
+        with store["lock"]:
+            if time.monotonic() < store["blocked_until"]:
+                raise ApiError("Sağlayıcı geçici olarak sorguyu durdurdu.", store["blocked_status"])
+            delay = store["next"] - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            store["next"] = time.monotonic() + MIN_INTERVAL
+        local = store["local"]
+        if not hasattr(local, "session"):
+            local.session = requests.Session()
+            local.session.headers.update({"x-kentkart-region": "116", "Accept": "application/json"})
+        r = local.session.get(
+            "https://otobusnerede.com/api/routes/" + quote(code, safe="") + "/buses",
+            params={"direction": direction}, timeout=(5, 10),
+        )
+        if r.status_code in (401, 403, 429, 503):
+            delay = 60
+            try:
+                delay = max(delay, int(r.headers.get("Retry-After", "60")))
+            except (TypeError, ValueError):
                 try:
-                    wait = max(60, int(response.headers.get("Retry-After", "60")))
-                except (TypeError, ValueError):
-                    wait = 60
-                    try:
-                        from email.utils import parsedate_to_datetime
-                        wait = max(60, (parsedate_to_datetime(response.headers["Retry-After"]) - datetime.now(timezone.utc)).total_seconds())
-                    except (KeyError, TypeError, ValueError, OverflowError):
-                        pass
-                gate["blocked_until"] = time.monotonic() + wait
-            return response
-        finally:
-            gate["next"] = time.monotonic() + 2.0
+                    from email.utils import parsedate_to_datetime
+                    delay = max(delay, (parsedate_to_datetime(r.headers["Retry-After"]) - datetime.now(timezone.utc)).total_seconds())
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+            with store["lock"]:
+                store["blocked_until"] = max(store["blocked_until"], time.monotonic() + delay)
+                store["blocked_status"] = r.status_code
+        return r
 
-# Alternatif sağlayıcı: yalnız açıkça yetkilendirilmiş kullanım için.
-# Kimlik, çerez veya erişim kontrolü taklidi yapılmaz.
-@st.cache_data(ttl=60, show_spinner=False)
-def alternative_direction(code, direction):
+def alternative_direction(code, direction, store):
+    key = (code, direction)
+    with store["lock"]:
+        cached = store["cache"].get(key)
+        if cached and time.monotonic() - cached[0] < CACHE_TTL:
+            return cached[1]
     try:
-        r = provider_get(code, direction)
+        r = provider_get(code, direction, store)
         r.raise_for_status()
         data = r.json()
-        if not isinstance(data, dict) or not isinstance(data.get("buses"), list):
-            raise ApiError("Beklenmeyen alternatif API yanıtı.")
-        if data["buses"] and not any(isinstance(v, dict) and v.get("plateNumber") and coords(v.get("lat"),v.get("lng")) for v in data["buses"]):
-            raise ApiError("Yanıtta geçerli plaka ve konum bulunamadı.")
+        if not isinstance(data, dict):
+            raise ApiError("Beklenmeyen API yanıtı.")
+        buses = data.get("buses", data.get("vehicles"))
+        if not isinstance(buses, list):
+            raise ApiError("Araç listesi yanıt içinde yok.")
         rows = []
-        for v in data["buses"]:
+        now = datetime.now(timezone.utc).isoformat()
+        for v in buses:
             if not isinstance(v, dict):
                 continue
             p = coords(v.get("lat"), v.get("lng"))
@@ -334,146 +361,155 @@ def alternative_direction(code, direction):
             rows.append(dict(plaka=str(v["plateNumber"]), hatkodu=code,
                              enlem=p[0], boylam=p[1], hiz=None, gunlukYolcu=None,
                              seferYolcu=None, yon="Gidiş" if direction == 0 else "Dönüş",
-                             editDate=None, kaynakZamani=datetime.now(timezone.utc).isoformat(), vehicleId=v.get("busId"),
+                             editDate=None, kaynakZamani=now, vehicleId=v.get("busId"),
                              stopId=v.get("stopId")))
-        if len(rows) != len(data["buses"]):
+        if len(rows) != len(buses):
             raise ApiError("Bazı araç kayıtları eksik; sorgu tam doğrulanamadı.")
+        with store["lock"]:
+            store["cache"][key] = (time.monotonic(), rows)
+            for v in rows:
+                store["last"][plate_key(v["plaka"])] = key
         return rows
     except requests.exceptions.HTTPError as e:
-        status = e.response.status_code if e.response is not None else "?"
+        status = e.response.status_code if e.response is not None else None
         raise ApiError(f"Sağlayıcı HTTP {status}", status=status) from e
     except (requests.exceptions.RequestException, ValueError) as e:
-        raise ApiError(f"Alternatif sağlayıcı bağlantı/yanıt hatası: {type(e).__name__}") from e
-
+        raise ApiError(f"Sağlayıcı bağlantı/yanıt hatası: {type(e).__name__}") from e
 
 def scan_order():
-    # Önce ÖHO hatları, sonra kalan bütün kayıtlı otobüs hatları.
-    return list(dict.fromkeys(norm(c) for c in OHO_BATI + OHO_DOGU + TUM_HATLAR if norm(c)))
+    return list(dict.fromkeys(OHO_BATI + OHO_DOGU + SPECIAL_ROUTES + TUM_HATLAR))
 
-def new_scan(plate):
-    return {"plate": plate, "routes": scan_order(), "index": 0,
-            "found": None, "failed": [], "halt": None, "complete": False,
-            "started": datetime.now(timezone.utc).isoformat()}
-
-def scan_plate(state, max_routes, update):
-    target = plate_key(state["plate"])
-    state["halt"] = None
-    end = min(len(state["routes"]), state["index"] + max_routes)
+def run_queries(keys, store, target=None, update=lambda *args: None):
+    # Kuyruğa yalnızca dört istek konur; eşleşme veya sınır durumunda
+    # yeni istek başlatılmaz. Başlamış en fazla üç istek tamamlanabilir.
+    keys = list(dict.fromkeys(keys))
+    results, errors = {}, []
+    found = None
+    halt = None
+    count = 0
     consecutive_errors = 0
-    while state["index"] < end:
-        code = state["routes"][state["index"]]
-        errors = []
-        for direction in (0, 1):
-            update(state, f"{code} • {'Gidiş' if direction == 0 else 'Dönüş'}")
-            try:
-                rows = alternative_direction(code, direction)
-                match = next((v for v in rows if plate_key(v["plaka"]) == target), None)
-                if match:
-                    state["found"] = match
-                    return
-            except ApiError as exc:
-                # Yetki / hız kısıtında veya servis hatasında ilerlemeyi durdur.
-                if exc.status in (401, 403, 429, 503):
-                    state["halt"] = f"{code}: {exc}. Sağlayıcının erişim veya servis koşulları doğrulanana kadar tarama durduruldu."
-                    return
-                errors.append(f"{code} / {direction}: {exc}")
-        state["failed"].extend(errors)
-        state["index"] += 1
-        consecutive_errors = consecutive_errors + 1 if errors and len(errors) == 2 else 0
-        update(state, code)
-        if consecutive_errors >= 3:
-            state["halt"] = "Arka arkaya üç hattın iki yönü de sorgulanamadı. Bağlantı kontrolü gerekli."
-            return
-    state["complete"] = state["index"] == len(state["routes"])
+    todo = iter(keys)
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        pending = {}
+        def enqueue():
+            k = next(todo, None)
+            if k is not None:
+                pending[pool.submit(alternative_direction, *k, store)] = k
+        for _ in range(min(MAX_WORKERS, len(keys))):
+            enqueue()
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for f in done:
+                k = pending.pop(f)
+                count += 1
+                try:
+                    rows = f.result()
+                    results[k] = rows
+                    consecutive_errors = 0
+                    if target:
+                        match = next((v for v in rows if plate_key(v["plaka"]) == target), None)
+                        if match and not found:
+                            found = match
+                except ApiError as exc:
+                    errors.append(f"{k[0]} / {k[1]}: {exc}")
+                    if exc.status not in (400, 404):
+                        consecutive_errors += 1
+                    if exc.status in (401,403,429,503):
+                        halt = f"{k[0]}: {exc}. Yeni istekler durduruldu."
+                    elif consecutive_errors >= 4:
+                        halt = "Art arda bağlantı hatası; tarama durduruldu."
+                update(count, len(keys), k[0])
+            if found or halt:
+                for f in pending:
+                    f.cancel()
+                break
+            for _ in done:
+                enqueue()
+    return results, errors, found, halt, count
 
-def plate_scan_ui():
-    st.subheader("🔎 Tüm hatlarda plaka sorgulama")
-    routes = scan_order()
-    st.caption(f"{len(routes)} kayıtlı otobüs hattı • Her hattın iki yönü • Önce ÖHO hatları")
-    st.info("Sorgular sırayla, en az 2 saniye aralıkla gönderilir. Araç bulunduğunda durulur. Tam tarama uzun sürebilir; sağlayıcı sınır koyarsa durur.")
-    with st.form("global_plate_form"):
-        plate = st.text_input("Aranacak plaka", placeholder="16 M 10076")
-        start = st.form_submit_button("PLAKA TARAMASINI BAŞLAT", type="primary")
-    if start:
-        if not is_plate(plate):
-            st.error("Geçerli bir plaka girin (ör. 16 M 10076).")
-            return
-        st.session_state.plate_scan = new_scan(plate.strip().upper())
-    state = st.session_state.get("plate_scan")
-    if not state:
-        return
-    # Her düğme tüm kalan hatları tarayabilir; ilk eşleşmede durur.
-    run = start
-    if not start and not state["found"] and not state["complete"]:
-        if state["halt"]:
-            st.warning(state["halt"])
-        run = st.button("Kalan hatları tara / devam et", key="scan_resume")
-    progress = st.progress(state["index"] / max(1,len(state["routes"])))
-    status = st.empty()
-    def update(s, current):
-        progress.progress(s["index"] / max(1,len(s["routes"])))
-        status.caption(f"{s['index']} / {len(s['routes'])} hat tarandı • {current}")
-    if run:
-        scan_plate(state, len(state["routes"]), update)
-    update(state, "Tarama tamamlandı" if state["complete"] else "Tarama durumu")
-    if state["found"]:
-        v = state["found"]
-        st.success(f"{v['plaka']} bulundu — Hat: {v['hatkodu']} | {v['yon']}")
-        st.caption("İlk eşleşme gösteriliyor. Konum, sağlayıcının son sunduğu kayıttır; GPS güncelleme zamanı bilinmiyor.")
-        vehicle_detail(v)
-    elif state["halt"]:
-        st.warning(state["halt"])
-    elif state["complete"] and not state["failed"]:
-        st.warning("Taranan kayıtlı hatlarda plaka bulunamadı. Araç servis dışında olabilir veya konumu yayınlanmıyor olabilir.")
-    elif state["complete"]:
-        st.warning("Başarılı sorgularda plaka bulunamadı; bazı yönler sorgulanamadığından kesin sonuç verilemez.")
-    if state["failed"]:
-        with st.expander(f"Başarısız yön sorguları ({len(state['failed'])})"):
-            for msg in state["failed"]:
-                st.text(msg)
-
+def find_plate(plate, store, update):
+    target = plate_key(plate)
+    with store["lock"]:
+        # Taze önbellekteki gerçek eşleşme varsa ağ isteğine gerek yok.
+        now = time.monotonic()
+        for _, (t, rows) in sorted(store["cache"].items(), key=lambda pair: pair[1][0], reverse=True):
+            if now - t < CACHE_TTL:
+                for v in rows:
+                    if plate_key(v["plaka"]) == target:
+                        return {}, [], v, None, 0
+        last = store["last"].get(target)
+    keys = [(code, d) for code in scan_order() for d in (0, 1)]
+    if last:
+        keys = [last, (last[0], 1-last[1])] + keys
+    return run_queries(keys, store, target, update)
 
 def alternative_ui():
     st.title("🚌 Cntooturk Takip Sistemi")
-    st.caption("Veri kaynağı: Otobüs Nerede | 60 sn önbellek | Manuel sorgu")
-    st.info("Yolcu ve hız verisi sunulmuyor; mevcut olmayan bilgiler — olarak gösterilir.")
-    mode = st.radio("Sorgulama türü", ["Hat sorgulama", "Tüm hatlarda plaka sorgulama"], horizontal=True)
-    if mode == "Tüm hatlarda plaka sorgulama":
-        plate_scan_ui()
-        return
-    with st.form("alternate_route_form"):
-        code = st.text_input("Hat numarası", placeholder="B16A, B/38, 6/E")
-        plate = st.text_input("Plaka filtresi (isteğe bağlı)")
+    st.caption("Otobüs Nerede • Tek arama • Hızlı tarama • 60 sn önbellek")
+    st.caption("Yolcu ve hız verisi mevcut değil. Özel hat adlarının API desteği henüz doğrulanmadı.")
+    with st.form("unified_search"):
+        query = st.text_input("Hat numarası veya plaka", placeholder="B/3, B/12, 131, 16M10171, SERVİS DIŞI")
         go = st.form_submit_button("SORGULA", type="primary")
     if go:
-        st.session_state.alt_result = None
-        code = norm(code)
-        if not code or not re.fullmatch(r"[0-9A-ZİÇĞÖŞÜ]{1,12}", code):
-            st.error("Geçerli hat numarası girin.")
+        st.session_state.pop("unified_result", None)
+        st.session_state.pop("unified_selected", None)
+        raw = query.strip()
+        if not raw:
+            st.warning("Hat numarası veya plaka girin.")
+            return
+        store = shared_state()
+        progress = st.progress(0.0)
+        status = st.empty()
+        def update(n, total, code):
+            progress.progress(min(1.0, n / max(1, total)))
+            status.caption(f"{n}/{total} yön sorgusu tamamlandı • {code}")
+        if is_plate(raw):
+            results, errors, found, halt, count = find_plate(raw, store, update)
+            st.session_state.unified_result = {"kind":"plate", "query":raw,"rows":[found] if found else [],"errors":errors,"halt":halt,"count":count}
         else:
-            try:
-                with st.spinner("Hat araçları alınıyor..."):
-                    first = alternative_direction(code, 0)
-                    second = alternative_direction(code, 1)
-                st.session_state.alt_result = (code, unique(first + second), plate, datetime.now(timezone.utc).isoformat(), len(first), len(second))
-            except ApiError as e:
-                show_error(e)
-    result = st.session_state.get("alt_result")
-    if result is not None:
-        code, rows, plate, timestamp, n0, n1 = result
-        st.subheader(f"Hat: {code}")
-        a,b = st.columns(2)
-        metric(a,"LİSTELENEN ARAÇ",len(rows))
-        metric(b,"TOPLAM YOLCU","—")
-        st.caption(f"Gidiş: {n0} | Dönüş: {n1} | Mükerrer plakalar toplamdan çıkarıldı.")
-        st.caption("Sorgu zamanı: " + fmt_time(timestamp) + " (yanıt 60 sn önbellekten gelebilir; GPS zamanı bilinmiyor)")
-        visible = [v for v in rows if not plate.strip() or plate_key(v["plaka"]) == plate_key(plate)]
-        if not visible:
-            st.warning("Başarılı yanıtta filtreye uygun araç bulunamadı.")
+            code = route_code(raw)
+            if code not in SPECIAL_ROUTES and not re.fullmatch(r"[0-9A-ZİÇĞÖŞÜ]{1,12}", code):
+                st.error("Geçerli hat numarası girin.")
+                return
+            results, errors, _, halt, count = run_queries([(code, 0), (code, 1)], store, update=update)
+            st.session_state.unified_result = {"kind":"route","query":code,"rows":unique([v for rows in results.values() for v in rows]),"errors":errors,"halt":halt,"count":count,"directions":{d:len(rows) for (c,d),rows in results.items()}}
+        progress.empty()
+        status.empty()
+    result = st.session_state.get("unified_result")
+    if not result:
+        return
+    rows = result["rows"]
+    if result["halt"]:
+        st.warning(result["halt"])
+    if result["errors"]:
+        with st.expander(f"Başarısız yön sorguları ({len(result['errors'])})"):
+            st.text("\n".join(result["errors"]))
+    if result["kind"] == "plate":
+        if rows:
+            v = rows[0]
+            st.success(f"{v['plaka']} bulundu — {v['hatkodu']} | {v['yon']}")
+            st.caption("İlk eşleşme; GPS güncelleme zamanı sağlayıcıdan alınmıyor.")
+            vehicle_detail(v)
+        elif result["errors"] or result["halt"]:
+            st.warning("Başarılı sorgularda araç bulunamadı. Eksik sorgular nedeniyle kesin sonuç verilemez.")
         else:
-            st.dataframe(pd.DataFrame([{"Plaka":v["plaka"],"Yön":v["yon"],"Durak ID":v.get("stopId"),"Hız":"—","Yolcu":"—"} for v in visible]),hide_index=True,use_container_width=True)
-            selected_plate = st.selectbox("Haritada gösterilecek araç", [v["plaka"] for v in visible], key="alt_vehicle_select")
-            vehicle_detail(next(v for v in visible if v["plaka"] == selected_plate))
+            st.warning("Taranan kayıtlı hatlarda plaka bulunamadı. Araç konumu yayınlanmıyor olabilir.")
+        return
+    code = result["query"]
+    st.subheader(f"Hat: {code}")
+    a,b = st.columns(2)
+    metric(a,"LİSTELENEN ARAÇ",len(rows) if result["directions"] else "—")
+    metric(b,"TOPLAM YOLCU","—")
+    ds = result["directions"]
+    st.caption(f"Gidiş: {ds.get(0,'—')} | Dönüş: {ds.get(1,'—')} | Tekil plaka sayısı")
+    if code in SPECIAL_ROUTES and result["errors"]:
+        st.warning("Bu özel hat adı sağlayıcının API'sinde farklı kodla tanımlanmış veya hiç yayınlanmıyor olabilir.")
+    if not rows:
+        st.warning("Araç bulunamadı." if not result["errors"] and not result["halt"] else "Tam araç listesi alınamadı.")
+        return
+    st.dataframe(pd.DataFrame([{"Plaka":v["plaka"],"Yön":v["yon"],"Durak ID":v.get("stopId"),"Hız":"—","Yolcu":"—"} for v in rows]),hide_index=True,use_container_width=True)
+    selected = st.selectbox("Haritada gösterilecek araç", [v["plaka"] for v in rows], key="unified_selected")
+    vehicle_detail(next(v for v in rows if v["plaka"] == selected))
 
 # Tek veri kaynağı: Otobüs Nerede. Yetki yoksa başka sunucuya istek atılmaz.
 try:
