@@ -547,7 +547,7 @@ def parse_query(raw):
     # Sayısal hat kodunu, plakanın içindeki rakamlardan ve durak ID'sinden ayır.
     text = fold(raw).strip()
     plate_matches = list(dict.fromkeys(plate_key(m.group()) for m in re.finditer(r"(?<![A-Z0-9])16\s*[A-Z]{1,3}\s*[0-9]{2,5}(?![A-Z0-9])", text)))
-    stop_match = re.search(r"\b(?:DURAK(?:\s*(?:ID|NO|NUMARASI))?\s*[:#]?\s*)([0-9]{1,8})\b", text)
+    stop_match = re.search(r"\b(?:DURAK(?:\s*(?:ID|NO|NUMARASI))?\s*[:#]?\s*)([0-9]{1,10})\b", text)
     stop_id = stop_match.group(1) if stop_match else None
     if len(plate_matches) == 2:
         return {"kind":"plate_pair", "value":plate_matches, "stop_id":stop_id}
@@ -902,6 +902,14 @@ def execute_search(parsed, raw, store, previous, update):
     kind,value=parsed['kind'],parsed['value']
     result={'kind':kind,'query':value,'raw':raw,'target_id':parsed['stop_id'],
             'rows':[],'errors':[],'halt':None}
+    # Moovit ve Otobüs Nerede ID uzayları ayrı. Doğrulanmış Moovit
+    # ID'sini eski sağlayıcıya göndermeyiz.
+    if parsed['stop_id'] and str(parsed['stop_id']) in moovit_stop_ids():
+        result['moovit_target']=str(parsed['stop_id'])
+        result['target_id']=None
+        if kind=='stop':
+            result['checked_at']=datetime.now(timezone.utc).isoformat()
+            return result
     if kind in ('plate','plate_pair'):
         wanted = value if kind=='plate_pair' else [value]
         if previous is None:
@@ -930,19 +938,388 @@ def execute_search(parsed, raw, store, previous, update):
     return result
 
 
+# --- MOOVIT — bağımsız kaynak, B33 ile doğrulanmış pilot ---
+# Tarayıcı oturumuna ait anahtarlar/WAF belirteçleri kopyalanmaz.
+# İstekler yalnızca sabit, HAR'da görülen adreslere gönderilir.
+MOOVIT_BASE = "https://moovitapp.com/api/lines/"
+MOOVIT_GROUPS = {"B33": 155946262}
+MOOVIT_CONFIG_DEFAULT = True
+MOOVIT_DAY_TTL = 3600
+MOOVIT_MAX_GPS_AGE = 120
+MOOVIT_ARCHIVE_DATE = "2026-12-25"
+
+# HAR kaydından yalnızca kamuya açık tarife ve durak bilgileri;
+# GPS örneği, kullanıcı anahtarı, çerez veya güvenlik belirteci yok.
+MOOVIT_ARCHIVE = {'syncedLineGroup': {'groupId': 155946262, 'lineSummaries': [{'lineId': 7168376, 'destination': 'Küçüksanayi İst. - Üniversite İst.', 'routeLongName': 'Üniversite İst. - Küçüksanayi İst.', 'onTimeAccuracyScore': 43}, {'lineId': 7168368, 'destination': 'Üniversite İst. - Küçüksanayi İst.', 'routeLongName': 'Üniversite İst. - Küçüksanayi İst.', 'onTimeAccuracyScore': 46}]}, 'syncedStops': [{'stopId': 46510448, 'stopName': 'Küçük Sanayi Peron 4', 'stopCode': 'D3529'}, {'stopId': 1425773, 'stopName': 'Küçük Sanayi 3.Sk 1', 'stopCode': 'D2463'}, {'stopId': 1424506, 'stopName': 'Küçük Sanayi Cami 2', 'stopCode': 'D0370'}, {'stopId': 1421473, 'stopName': 'Küçük Sanayi 3', 'stopCode': 'D0466'}, {'stopId': 46512603, 'stopName': 'Küçük Sanayi 6', 'stopCode': 'D2840'}, {'stopId': 1541641610, 'stopName': 'Çali Yolu 4'}, {'stopId': 1541673601, 'stopName': 'Çali Yolu 6'}, {'stopId': 46513528, 'stopName': 'Demirci Cd. 18', 'stopCode': 'D3717'}, {'stopId': 1373980, 'stopName': 'Demirci Cd. 1', 'stopCode': 'D0440'}, {'stopId': 1370567, 'stopName': 'Demirci Cd. 6', 'stopCode': 'D0451'}, {'stopId': 1373054, 'stopName': 'Demirci Cd. 12', 'stopCode': 'D2844'}, {'stopId': 1371826, 'stopName': 'Demirci Cd. 14', 'stopCode': 'D2845'}, {'stopId': 626432185, 'stopName': 'Doğan Cd.1', 'stopCode': 'D6127'}, {'stopId': 46514454, 'stopName': 'Dere Sk. 1', 'stopCode': 'D0446'}, {'stopId': 46511138, 'stopName': 'Dere Sk. 5', 'stopCode': 'D5565'}, {'stopId': 1541641604, 'stopName': 'Çali 9'}, {'stopId': 1541641603, 'stopName': 'Çali 7'}, {'stopId': 1541639985, 'stopName': 'Çali Kapali Yüzme Havuzu 2'}, {'stopId': 1541639984, 'stopName': 'Çali 3'}, {'stopId': 1541639982, 'stopName': 'Çakmak Halil Cami'}, {'stopId': 1541639981, 'stopName': 'Orman İşletme Şefliği'}, {'stopId': 1541639979, 'stopName': 'Çali 2'}, {'stopId': 1541637815, 'stopName': 'Koşuyolu Cd. 1'}, {'stopId': 1541637609, 'stopName': 'Hürriyet Caddesi 1/A'}, {'stopId': 46511425, 'stopName': 'Yaylacık Yolu Cd. 1', 'stopCode': 'D1757'}, {'stopId': 46511594, 'stopName': 'Yaylacık Yolu Cd. 3', 'stopCode': 'D1903'}, {'stopId': 46511631, 'stopName': 'Yaylacık Yolu Cd. 5', 'stopCode': 'D1931'}, {'stopId': 46511132, 'stopName': 'Yaylacık 19. Sk. 1', 'stopCode': 'D5563'}, {'stopId': 46510157, 'stopName': 'Yaylacık 2 (Nilüfer)', 'stopCode': 'D1248'}, {'stopId': 46513333, 'stopName': 'Yaylacık 17 (Nilüfer)', 'stopCode': 'D3549-S'}, {'stopId': 46510160, 'stopName': 'Yaylacık 4 (Nilüfer)', 'stopCode': 'D1249-S'}, {'stopId': 46512550, 'stopName': 'Yaylacık 13 (Nilüfer)', 'stopCode': 'D2777-S'}, {'stopId': 46510161, 'stopName': 'Yaylacık 5 (Nilüfer)', 'stopCode': 'D1250'}, {'stopId': 46510162, 'stopName': 'Yaylacık 6 (Nilüfer)', 'stopCode': 'D1251'}, {'stopId': 46510164, 'stopName': 'Yaylacık 8 (Nilüfer)', 'stopCode': 'D1252'}, {'stopId': 46510165, 'stopName': 'Tahtalı 7', 'stopCode': 'D1253'}, {'stopId': 46515288, 'stopName': 'Tahtalı 6', 'stopCode': 'D0546'}, {'stopId': 46515271, 'stopName': 'Tahtalı 3', 'stopCode': 'D0544-S'}, {'stopId': 46513632, 'stopName': 'Tahtalı 14', 'stopCode': 'D3812'}, {'stopId': 46515275, 'stopName': 'Tahtalı 4', 'stopCode': 'D0545'}, {'stopId': 46510168, 'stopName': 'Tahtalı 10', 'stopCode': 'D1255'}, {'stopId': 46510171, 'stopName': 'Tahtalı 12', 'stopCode': 'D1256'}, {'stopId': 1180061220, 'stopName': 'Tahtalı 16', 'stopCode': 'D6223'}, {'stopId': 46510173, 'stopName': 'Kayapa 1', 'stopCode': 'D1257'}, {'stopId': 46513847, 'stopName': 'Kayapa Yolu 1', 'stopCode': 'D4074'}, {'stopId': 46512088, 'stopName': 'Kayapa 8', 'stopCode': 'D2329-S'}, {'stopId': 46510174, 'stopName': 'Kayapa 2', 'stopCode': 'D1258'}, {'stopId': 46513311, 'stopName': 'Mehmet Akif Ersoy Cd. 2', 'stopCode': 'D3527'}, {'stopId': 46513923, 'stopName': 'Kayapa 15', 'stopCode': 'D4163'}, {'stopId': 46512094, 'stopName': 'Kayapa 11', 'stopCode': 'D2334'}, {'stopId': 46513401, 'stopName': 'Kayapa Toki Yolu 4', 'stopCode': 'D3605'}, {'stopId': 46514383, 'stopName': 'Atlı Çayır Blv. 4', 'stopCode': 'D3859'}, {'stopId': 593967881, 'stopName': 'Atlı Çayır Blv. 6', 'stopCode': 'D4635'}, {'stopId': 593963626, 'stopName': 'Atlı Çayır Blv. 12', 'stopCode': 'D5586'}, {'stopId': 46514381, 'stopName': 'Atlı Çayır Blv. 2', 'stopCode': 'D6443'}, {'stopId': 46512077, 'stopName': 'Kayapa Toki 2', 'stopCode': 'D2321'}, {'stopId': 46512078, 'stopName': 'Kayapa Toki 3', 'stopCode': 'D2322'}, {'stopId': 46510176, 'stopName': 'Kayapa Toki 1', 'stopCode': 'D1260'}, {'stopId': 46512080, 'stopName': 'Kayapa Toki 6', 'stopCode': 'D2325'}, {'stopId': 46512083, 'stopName': 'Kayapa Toki 8', 'stopCode': 'D2326'}, {'stopId': 803959, 'stopName': 'Atlı Çayır Blv. 13', 'stopCode': 'D6465'}, {'stopId': 768111713, 'stopName': 'Kayapa Toki Yolu 1', 'stopCode': 'D2284'}, {'stopId': 1541210323, 'stopName': 'Uludağ Üniversitesi İstasyonu 2'}, {'stopId': 1541210322, 'stopName': 'Üniversite Kavşağı Yan Yol 2', 'stopCode': 'D1227'}, {'stopId': 1437174, 'stopName': 'Uludağ Üniversitesi İstasyonu 4', 'stopCode': 'D3718'}, {'stopId': 1375191, 'stopName': 'Uludağ Üniversitesi Peron 5', 'stopCode': 'D4281'}, {'stopId': 1541210326, 'stopName': 'Atatürk Cd. (B33 Duraği)'}, {'stopId': 803960, 'stopName': 'Atlı Çayır Blv. 14', 'stopCode': 'D3335'}, {'stopId': 46512084, 'stopName': 'Kayapa Toki 9', 'stopCode': 'D2326-S'}, {'stopId': 46512082, 'stopName': 'Kayapa Toki 7', 'stopCode': 'D2325-S'}, {'stopId': 46512079, 'stopName': 'Kayapa Toki 5', 'stopCode': 'D2324'}, {'stopId': 46512085, 'stopName': 'Kayapa Toki 10', 'stopCode': 'D2327'}, {'stopId': 46512089, 'stopName': 'Kayapa Toki 11', 'stopCode': 'D2330'}, {'stopId': 46514379, 'stopName': 'Atlı Çayır Blv. 1', 'stopCode': 'D3606'}, {'stopId': 46510706, 'stopName': 'Atlı Çayır Blv. 7', 'stopCode': 'D5242'}, {'stopId': 46515369, 'stopName': 'Atlı Çayır Blv. 5', 'stopCode': 'D4634'}, {'stopId': 46514382, 'stopName': 'Atlı Çayır Blv. 3', 'stopCode': 'D3858'}, {'stopId': 46511056, 'stopName': 'Kayapa Toki Yolu 6', 'stopCode': 'D5398'}, {'stopId': 46512551, 'stopName': 'Kayapa 14', 'stopCode': 'D2778'}, {'stopId': 46512093, 'stopName': 'Kayapa 10', 'stopCode': 'D2333'}, {'stopId': 46512091, 'stopName': 'Mehmet Akif Ersoy Cd. 1', 'stopCode': 'D2332'}, {'stopId': 46512090, 'stopName': 'Kayapa 9', 'stopCode': 'D2331'}, {'stopId': 46512087, 'stopName': 'Kayapa 7', 'stopCode': 'D2329'}, {'stopId': 46513848, 'stopName': 'Kayapa Yolu 2', 'stopCode': 'D4075'}, {'stopId': 46512086, 'stopName': 'Kayapa 6', 'stopCode': 'D2328'}, {'stopId': 1180061219, 'stopName': 'Tahtalı 15', 'stopCode': 'D6222'}, {'stopId': 46510172, 'stopName': 'Tahtalı 13', 'stopCode': 'D1256-S'}, {'stopId': 46510170, 'stopName': 'Tahtalı 11', 'stopCode': 'D6442'}, {'stopId': 46515280, 'stopName': 'Tahtalı 5', 'stopCode': 'D0545-S'}, {'stopId': 46510167, 'stopName': 'Tahtalı 9', 'stopCode': 'D1254'}, {'stopId': 46515265, 'stopName': 'Tahtalı 2', 'stopCode': 'D0544'}, {'stopId': 46515259, 'stopName': 'Tahtalı 1', 'stopCode': 'D0543'}, {'stopId': 46510166, 'stopName': 'Tahtalı 8', 'stopCode': 'D1253-S'}, {'stopId': 46514504, 'stopName': 'Yaylacık 18 (Nilüfer)', 'stopCode': 'D4268'}, {'stopId': 46510163, 'stopName': 'Yaylacık 7 (Nilüfer)', 'stopCode': 'D1251-S'}, {'stopId': 46510175, 'stopName': 'Yaylacık 9 (Nilüfer)', 'stopCode': 'D1259'}, {'stopId': 46512549, 'stopName': 'Yaylacık 12 (Nilüfer)', 'stopCode': 'D2777'}, {'stopId': 46510158, 'stopName': 'Yaylacık 3 (Nilüfer)', 'stopCode': 'D1249'}, {'stopId': 46513332, 'stopName': 'Yaylacık 16 (Nilüfer)', 'stopCode': 'D3549'}, {'stopId': 46513331, 'stopName': 'Yaylacık 15 (Nilüfer)', 'stopCode': 'D3548'}, {'stopId': 46511632, 'stopName': 'Yaylacık Yolu Cd. 6', 'stopCode': 'D1932'}, {'stopId': 46511613, 'stopName': 'Yaylacık Yolu Cd. 4', 'stopCode': 'D1915'}, {'stopId': 46511449, 'stopName': 'Yaylacık Yolu Cd. 2', 'stopCode': 'D1782'}, {'stopId': 46511364, 'stopName': 'Koşuyolu Cd. 4', 'stopCode': 'D1700'}, {'stopId': 1541637814, 'stopName': 'Koşuyolu Cd. 2'}, {'stopId': 1541639978, 'stopName': 'Çali Meydani'}, {'stopId': 1541639983, 'stopName': 'Çali 4'}, {'stopId': 1541639980, 'stopName': 'Çali Mezarliği'}, {'stopId': 1541639987, 'stopName': 'Çali 5'}, {'stopId': 1541639986, 'stopName': 'Çali Kapali Yüzme Havuzu 1'}, {'stopId': 1541641613, 'stopName': 'Çali 6'}, {'stopId': 1541641614, 'stopName': 'Ömer Biltekin Caddesi 31'}, {'stopId': 534512798, 'stopName': 'Dere Sk. 6', 'stopCode': 'D5566'}, {'stopId': 46514457, 'stopName': 'Dere Sk. 2', 'stopCode': 'D6325'}, {'stopId': 626432186, 'stopName': 'Dere Cd.2', 'stopCode': 'D6128'}, {'stopId': 1371824, 'stopName': 'Demirci Cd. 19', 'stopCode': 'D4007'}, {'stopId': 1373052, 'stopName': 'Demirci Cd. 13', 'stopCode': 'D2845'}, {'stopId': 1370571, 'stopName': 'Demirci Cd. 9', 'stopCode': 'D0453'}, {'stopId': 1373988, 'stopName': 'Demirci Cd. 11', 'stopCode': 'D2843'}, {'stopId': 46513385, 'stopName': 'Demirci Cd. 17', 'stopCode': 'D3591'}, {'stopId': 46514475, 'stopName': 'Demirci Cd. 10', 'stopCode': 'D0454'}, {'stopId': 1541673599, 'stopName': 'Çali Yolu 24'}, {'stopId': 1541673602, 'stopName': 'Çali Yolu 25'}, {'stopId': 1541673603, 'stopName': 'Çali Yolu 26'}, {'stopId': 1421433, 'stopName': 'Küçük Sanayi 4', 'stopCode': 'D2461'}, {'stopId': 1422085, 'stopName': 'Küçük Sanayi 5', 'stopCode': 'D2462'}, {'stopId': 1541673611, 'stopName': 'Küçük Sanayi Cami 1', 'stopCode': 'D0364'}, {'stopId': 1541673612, 'stopName': 'Küçük Sanayi 1'}], 'syncedPatterns': [{'tripPatternId': 16104388, 'stopIds': [46510448, 1425773, 1424506, 1421473, 46512603, 1541641610, 1541673601, 46513528, 1373980, 1370567, 1373054, 1371826, 626432185, 46514454, 46511138, 1541641604, 1541641603, 1541639985, 1541639984, 1541639982, 1541639981, 1541639979, 1541637815, 1541637609, 46511425, 46511594, 46511631, 46511132, 46510157, 46513333, 46510160, 46512550, 46510161, 46510162, 46510164, 46510165, 46515288, 46515271, 46513632, 46515275, 46510168, 46510171, 1180061220, 46510173, 46513847, 46512088, 46510174, 46513311, 46513923, 46512094, 46513401, 46514383, 593967881, 593963626, 46514381, 46512077, 46512078, 46510176, 46512080, 46512083, 803959, 768111713, 1541210323, 1541210322, 1437174], 'stopNames': ['Küçük Sanayi Peron 4', 'Küçük Sanayi 3.Sk 1', 'Küçük Sanayi Cami 2', 'Küçük Sanayi 3', 'Küçük Sanayi 6', 'Çali Yolu 4', 'Çali Yolu 6', 'Demirci Cd. 18', 'Demirci Cd. 1', 'Demirci Cd. 6', 'Demirci Cd. 12', 'Demirci Cd. 14', 'Doğan Cd.1', 'Dere Sk. 1', 'Dere Sk. 5', 'Çali 9', 'Çali 7', 'Çali Kapali Yüzme Havuzu 2', 'Çali 3', 'Çakmak Halil Cami', 'Orman İşletme Şefliği', 'Çali 2', 'Koşuyolu Cd. 1', 'Hürriyet Caddesi 1/A', 'Yaylacık Yolu Cd. 1', 'Yaylacık Yolu Cd. 3', 'Yaylacık Yolu Cd. 5', 'Yaylacık 19. Sk. 1', 'Yaylacık 2 (Nilüfer)', 'Yaylacık 17 (Nilüfer)', 'Yaylacık 4 (Nilüfer)', 'Yaylacık 13 (Nilüfer)', 'Yaylacık 5 (Nilüfer)', 'Yaylacık 6 (Nilüfer)', 'Yaylacık 8 (Nilüfer)', 'Tahtalı 7', 'Tahtalı 6', 'Tahtalı 3', 'Tahtalı 14', 'Tahtalı 4', 'Tahtalı 10', 'Tahtalı 12', 'Tahtalı 16', 'Kayapa 1', 'Kayapa Yolu 1', 'Kayapa 8', 'Kayapa 2', 'Mehmet Akif Ersoy Cd. 2', 'Kayapa 15', 'Kayapa 11', 'Kayapa Toki Yolu 4', 'Atlı Çayır Blv. 4', 'Atlı Çayır Blv. 6', 'Atlı Çayır Blv. 12', 'Atlı Çayır Blv. 2', 'Kayapa Toki 2', 'Kayapa Toki 3', 'Kayapa Toki 1', 'Kayapa Toki 6', 'Kayapa Toki 8', 'Atlı Çayır Blv. 13', 'Kayapa Toki Yolu 1', 'Uludağ Üniversitesi İstasyonu 2', 'Üniversite Kavşağı Yan Yol 2', 'Uludağ Üniversitesi İstasyonu 4']}, {'tripPatternId': 16114600, 'stopIds': [1375191, 1541210326, 803960, 46512084, 46512082, 46512079, 46512085, 46512089, 46514379, 46510706, 46515369, 46514382, 46511056, 46512551, 46512093, 46512091, 46512090, 46512087, 46513848, 46512086, 1180061219, 46510172, 46510170, 46515280, 46510167, 46515265, 46515259, 46510166, 46514504, 46510163, 46510175, 46512549, 46510158, 46513332, 46513331, 46511632, 46511613, 46511449, 46511364, 1541637814, 1541639978, 1541639983, 1541639980, 1541639987, 1541639986, 1541641613, 1541641614, 534512798, 46514457, 626432186, 1371824, 1373052, 1370571, 1373988, 46513385, 46514475, 1541673599, 1541673602, 1541673603, 1421433, 1422085, 1541673611, 1541673612, 46510448], 'stopNames': ['Uludağ Üniversitesi Peron 5', 'Atatürk Cd. (B33 Duraği)', 'Atlı Çayır Blv. 14', 'Kayapa Toki 9', 'Kayapa Toki 7', 'Kayapa Toki 5', 'Kayapa Toki 10', 'Kayapa Toki 11', 'Atlı Çayır Blv. 1', 'Atlı Çayır Blv. 7', 'Atlı Çayır Blv. 5', 'Atlı Çayır Blv. 3', 'Kayapa Toki Yolu 6', 'Kayapa 14', 'Kayapa 10', 'Mehmet Akif Ersoy Cd. 1', 'Kayapa 9', 'Kayapa 7', 'Kayapa Yolu 2', 'Kayapa 6', 'Tahtalı 15', 'Tahtalı 13', 'Tahtalı 11', 'Tahtalı 5', 'Tahtalı 9', 'Tahtalı 2', 'Tahtalı 1', 'Tahtalı 8', 'Yaylacık 18 (Nilüfer)', 'Yaylacık 7 (Nilüfer)', 'Yaylacık 9 (Nilüfer)', 'Yaylacık 12 (Nilüfer)', 'Yaylacık 3 (Nilüfer)', 'Yaylacık 16 (Nilüfer)', 'Yaylacık 15 (Nilüfer)', 'Yaylacık Yolu Cd. 6', 'Yaylacık Yolu Cd. 4', 'Yaylacık Yolu Cd. 2', 'Koşuyolu Cd. 4', 'Koşuyolu Cd. 2', 'Çali Meydani', 'Çali 4', 'Çali Mezarliği', 'Çali 5', 'Çali Kapali Yüzme Havuzu 1', 'Çali 6', 'Ömer Biltekin Caddesi 31', 'Dere Sk. 6', 'Dere Sk. 2', 'Dere Cd.2', 'Demirci Cd. 19', 'Demirci Cd. 13', 'Demirci Cd. 9', 'Demirci Cd. 11', 'Demirci Cd. 17', 'Demirci Cd. 10', 'Çali Yolu 24', 'Çali Yolu 25', 'Çali Yolu 26', 'Küçük Sanayi 4', 'Küçük Sanayi 5', 'Küçük Sanayi Cami 1', 'Küçük Sanayi 1', 'Küçük Sanayi Peron 4']}], 'lineTrips': {'linesTrips': [{'lineId': 7168368, 'tripGroups': [{'tripIntervalsId': 158092536, 'departuresUtc': [1798182000000, 1798183200000, 1798184400000, 1798185600000, 1798187400000, 1798189200000, 1798191000000, 1798192800000, 1798194600000, 1798196400000]}, {'tripIntervalsId': 158092648, 'departuresUtc': [1798169400000]}, {'tripIntervalsId': 158093800, 'departuresUtc': [1798216200000]}, {'tripIntervalsId': 158093209, 'departuresUtc': [1798218600000, 1798219800000, 1798221600000]}, {'tripIntervalsId': 158092426, 'departuresUtc': [1798180800000]}, {'tripIntervalsId': 158092874, 'departuresUtc': [1798170600000]}, {'tripIntervalsId': 158092267, 'departuresUtc': [1798171800000, 1798172400000, 1798173000000, 1798173600000, 1798174200000, 1798174800000, 1798175400000, 1798176000000, 1798176900000, 1798177800000, 1798200000000, 1798201800000, 1798203600000, 1798204500000, 1798205400000, 1798206300000, 1798207200000, 1798208100000, 1798209000000, 1798209900000, 1798210800000, 1798211700000, 1798212600000, 1798213800000]}, {'tripIntervalsId': 158092572, 'departuresUtc': [1798198200000]}, {'tripIntervalsId': 158093164, 'departuresUtc': [1798178700000]}, {'tripIntervalsId': 158092525, 'departuresUtc': [1798217400000]}, {'tripIntervalsId': 158092832, 'departuresUtc': [1798215000000]}, {'tripIntervalsId': 158092230, 'departuresUtc': [1798179600000]}], 'tripIntervals': [{'tripIntervalsId': 158093164, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1352, 1416, 1478, 1531, 1629, 1685, 1726, 1751, 1836, 1892, 1972, 2031, 2069, 2098, 2130, 2158, 2175, 2236, 2307, 2345, 2394, 2462, 2511, 2551, 2583, 2640, 2704, 2735, 2773, 2842, 2924, 2981, 3080, 3132, 3200, 3261, 3310, 3346, 3375, 3432, 3482, 3558, 3597, 3656, 3717, 3787]}, {'tripIntervalsId': 158092572, 'tripPatternId': 16114600, 'intervals': [174, 286, 361, 389, 422, 455, 500, 566, 612, 663, 714, 824, 874, 906, 967, 1001, 1077, 1135, 1189, 1241, 1285, 1366, 1413, 1447, 1468, 1539, 1585, 1652, 1701, 1732, 1756, 1783, 1806, 1823, 1884, 1955, 1993, 2042, 2110, 2159, 2199, 2231, 2288, 2352, 2383, 2421, 2490, 2572, 2629, 2728, 2780, 2848, 2909, 2958, 3001, 3036, 3105, 3165, 3256, 3303, 3374, 3448, 3532]}, {'tripIntervalsId': 158092525, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 712, 759, 806, 908, 954, 984, 1040, 1071, 1141, 1194, 1243, 1291, 1332, 1407, 1450, 1481, 1500, 1565, 1608, 1670, 1715, 1744, 1766, 1791, 1813, 1826, 1873, 1927, 1956, 1993, 2045, 2083, 2114, 2138, 2182, 2231, 2255, 2284, 2337, 2400, 2444, 2520, 2560, 2613, 2660, 2698, 2731, 2758, 2811, 2857, 2927, 2963, 3017, 3074, 3139]}, {'tripIntervalsId': 158093800, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1352, 1416, 1478, 1531, 1629, 1685, 1726, 1751, 1836, 1879, 1941, 1986, 2015, 2037, 2062, 2084, 2097, 2144, 2198, 2227, 2264, 2316, 2354, 2385, 2409, 2453, 2502, 2526, 2555, 2608, 2671, 2715, 2791, 2831, 2884, 2931, 2969, 3002, 3029, 3082, 3128, 3198, 3234, 3288, 3345, 3410]}, {'tripIntervalsId': 158092648, 'tripPatternId': 16114600, 'intervals': [161, 273, 342, 368, 398, 428, 470, 531, 573, 620, 667, 769, 815, 845, 901, 932, 1002, 1055, 1104, 1152, 1193, 1268, 1311, 1342, 1361, 1426, 1469, 1531, 1576, 1605, 1627, 1652, 1674, 1687, 1734, 1788, 1817, 1866, 1934, 1983, 2023, 2055, 2112, 2176, 2207, 2245, 2314, 2396, 2453, 2552, 2604, 2672, 2733, 2782, 2825, 2860, 2929, 2989, 3080, 3127, 3198, 3272, 3356]}, {'tripIntervalsId': 158092536, 'tripPatternId': 16114600, 'intervals': [174, 286, 361, 389, 422, 455, 500, 566, 612, 663, 714, 824, 874, 906, 967, 1001, 1077, 1135, 1189, 1241, 1285, 1366, 1413, 1447, 1468, 1539, 1585, 1652, 1701, 1732, 1756, 1783, 1806, 1820, 1871, 1930, 1962, 2003, 2059, 2100, 2134, 2161, 2209, 2263, 2289, 2320, 2377, 2445, 2493, 2575, 2618, 2675, 2726, 2767, 2803, 2832, 2889, 2939, 3015, 3054, 3113, 3174, 3244]}, {'tripIntervalsId': 158093209, 'tripPatternId': 16114600, 'intervals': [161, 263, 332, 358, 388, 418, 460, 521, 563, 610, 657, 759, 805, 835, 891, 922, 992, 1045, 1094, 1142, 1183, 1258, 1301, 1332, 1351, 1416, 1459, 1521, 1566, 1595, 1617, 1642, 1664, 1677, 1724, 1778, 1807, 1844, 1896, 1934, 1965, 1989, 2033, 2082, 2106, 2135, 2188, 2251, 2295, 2371, 2411, 2464, 2511, 2549, 2582, 2609, 2662, 2708, 2778, 2814, 2868, 2925, 2990]}, {'tripIntervalsId': 158092874, 'tripPatternId': 16114600, 'intervals': [161, 273, 342, 368, 398, 428, 470, 531, 573, 620, 681, 813, 873, 912, 985, 1025, 1117, 1186, 1250, 1312, 1365, 1463, 1519, 1560, 1585, 1670, 1726, 1806, 1865, 1903, 1932, 1964, 1992, 2009, 2070, 2141, 2179, 2228, 2296, 2345, 2385, 2417, 2474, 2538, 2569, 2607, 2676, 2758, 2815, 2914, 2966, 3034, 3095, 3144, 3187, 3222, 3291, 3351, 3442, 3489, 3560, 3634, 3718]}, {'tripIntervalsId': 158092426, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1341, 1395, 1447, 1491, 1572, 1619, 1653, 1674, 1745, 1791, 1858, 1907, 1938, 1962, 1989, 2012, 2026, 2077, 2136, 2168, 2209, 2265, 2306, 2340, 2367, 2415, 2469, 2495, 2526, 2583, 2651, 2699, 2781, 2824, 2881, 2932, 2973, 3009, 3038, 3095, 3145, 3221, 3260, 3319, 3380, 3450]}, {'tripIntervalsId': 158092267, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1352, 1416, 1478, 1531, 1629, 1685, 1726, 1751, 1836, 1892, 1972, 2031, 2069, 2098, 2130, 2158, 2175, 2236, 2307, 2345, 2394, 2462, 2511, 2551, 2583, 2640, 2704, 2735, 2773, 2842, 2924, 2981, 3080, 3132, 3200, 3261, 3310, 3353, 3388, 3457, 3517, 3608, 3655, 3726, 3800, 3884]}, {'tripIntervalsId': 158092230, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1352, 1416, 1478, 1531, 1629, 1685, 1726, 1751, 1836, 1892, 1972, 2031, 2069, 2098, 2130, 2158, 2175, 2236, 2307, 2345, 2394, 2462, 2503, 2537, 2564, 2612, 2666, 2692, 2723, 2780, 2848, 2896, 2978, 3021, 3078, 3129, 3170, 3206, 3235, 3292, 3342, 3418, 3457, 3516, 3577, 3647]}, {'tripIntervalsId': 158092832, 'tripPatternId': 16114600, 'intervals': [209, 334, 424, 457, 497, 537, 591, 670, 725, 786, 847, 979, 1039, 1078, 1151, 1191, 1283, 1352, 1416, 1478, 1531, 1629, 1685, 1726, 1751, 1836, 1892, 1972, 2031, 2069, 2098, 2130, 2158, 2175, 2236, 2307, 2345, 2394, 2462, 2511, 2551, 2583, 2640, 2704, 2735, 2773, 2842, 2924, 2981, 3080, 3120, 3173, 3220, 3258, 3291, 3318, 3371, 3417, 3487, 3523, 3577, 3634, 3699]}]}, {'lineId': 7168376, 'tripGroups': [{'tripIntervalsId': 159737825, 'departuresUtc': [1798215000000]}, {'tripIntervalsId': 159737774, 'departuresUtc': [1798182600000, 1798183500000, 1798185600000, 1798187400000, 1798191000000, 1798192800000, 1798194600000, 1798196400000]}, {'tripIntervalsId': 159737934, 'departuresUtc': [1798218000000]}, {'tripIntervalsId': 159737748, 'departuresUtc': [1798171800000, 1798172400000, 1798173000000, 1798173900000, 1798174800000, 1798175700000, 1798176600000, 1798177800000, 1798200000000, 1798201800000, 1798202700000, 1798203600000, 1798204500000, 1798205400000, 1798206300000, 1798207200000, 1798209000000, 1798210200000, 1798211400000, 1798212600000, 1798213800000]}, {'tripIntervalsId': 159737972, 'departuresUtc': [1798170000000]}, {'tripIntervalsId': 159737765, 'departuresUtc': [1798180200000]}, {'tripIntervalsId': 159737845, 'departuresUtc': [1798170600000]}, {'tripIntervalsId': 159738311, 'departuresUtc': [1798198200000]}, {'tripIntervalsId': 159737901, 'departuresUtc': [1798169400000]}, {'tripIntervalsId': 159737931, 'departuresUtc': [1798181400000]}], 'tripIntervals': [{'tripIntervalsId': 159737845, 'tripPatternId': 16104388, 'intervals': [39, 102, 158, 187, 253, 295, 391, 444, 486, 538, 577, 619, 718, 806, 883, 913, 956, 998, 1032, 1065, 1106, 1145, 1202, 1259, 1303, 1371, 1413, 1455, 1471, 1499, 1532, 1563, 1601, 1647, 1739, 1795, 1881, 1905, 1943, 1973, 2089, 2131, 2206, 2267, 2338, 2430, 2472, 2545, 2577, 2633, 2764, 2820, 2883, 2941, 3022, 3072, 3112, 3150, 3184, 3274, 3439, 3598, 3755, 3923]}, {'tripIntervalsId': 159737765, 'tripPatternId': 16104388, 'intervals': [51, 133, 206, 243, 329, 383, 508, 577, 631, 698, 749, 804, 903, 991, 1068, 1098, 1141, 1183, 1217, 1250, 1291, 1330, 1387, 1444, 1488, 1556, 1598, 1640, 1656, 1684, 1717, 1748, 1786, 1832, 1909, 1956, 2028, 2048, 2080, 2105, 2202, 2237, 2300, 2351, 2410, 2487, 2522, 2583, 2610, 2657, 2766, 2813, 2866, 2914, 2982, 3024, 3057, 3089, 3117, 3192, 3330, 3463, 3594, 3734]}, {'tripIntervalsId': 159737972, 'tripPatternId': 16104388, 'intervals': [39, 102, 158, 187, 253, 295, 391, 444, 486, 538, 577, 619, 695, 763, 822, 845, 878, 910, 936, 961, 992, 1022, 1066, 1110, 1144, 1196, 1228, 1270, 1286, 1314, 1347, 1378, 1416, 1462, 1554, 1610, 1696, 1720, 1758, 1788, 1904, 1946, 2021, 2082, 2153, 2245, 2287, 2360, 2392, 2448, 2579, 2635, 2698, 2756, 2837, 2887, 2927, 2965, 2999, 3089, 3254, 3413, 3570, 3738]}, {'tripIntervalsId': 159737748, 'tripPatternId': 16104388, 'intervals': [51, 133, 206, 243, 329, 383, 508, 577, 631, 698, 749, 804, 903, 991, 1068, 1098, 1141, 1183, 1217, 1250, 1291, 1330, 1387, 1444, 1488, 1556, 1598, 1640, 1656, 1684, 1717, 1748, 1786, 1832, 1924, 1980, 2066, 2090, 2128, 2158, 2274, 2316, 2391, 2452, 2523, 2615, 2657, 2730, 2762, 2818, 2949, 3005, 3068, 3126, 3207, 3257, 3297, 3335, 3369, 3459, 3624, 3783, 3940, 4108]}, {'tripIntervalsId': 159738311, 'tripPatternId': 16104388, 'intervals': [43, 112, 173, 204, 276, 321, 425, 483, 528, 584, 627, 673, 756, 829, 893, 918, 954, 989, 1017, 1045, 1079, 1112, 1159, 1207, 1244, 1301, 1336, 1371, 1385, 1409, 1436, 1462, 1494, 1532, 1609, 1656, 1728, 1748, 1780, 1805, 1921, 1963, 2038, 2099, 2170, 2262, 2304, 2377, 2409, 2465, 2596, 2652, 2715, 2773, 2854, 2904, 2944, 2982, 3016, 3106, 3271, 3430, 3587, 3755]}, {'tripIntervalsId': 159737825, 'tripPatternId': 16104388, 'intervals': [51, 133, 206, 243, 329, 383, 508, 577, 631, 698, 749, 804, 903, 991, 1068, 1098, 1141, 1183, 1217, 1250, 1291, 1330, 1387, 1444, 1488, 1556, 1598, 1640, 1656, 1684, 1717, 1748, 1786, 1832, 1924, 1980, 2066, 2090, 2128, 2158, 2274, 2316, 2391, 2452, 2523, 2615, 2657, 2730, 2762, 2818, 2949, 3005, 3054, 3098, 3160, 3199, 3230, 3260, 3286, 3355, 3482, 3605, 3726, 3855]}, {'tripIntervalsId': 159737901, 'tripPatternId': 16104388, 'intervals': [39, 102, 158, 187, 253, 295, 391, 444, 486, 538, 577, 619, 695, 763, 822, 845, 878, 910, 936, 961, 992, 1022, 1066, 1110, 1144, 1196, 1228, 1261, 1273, 1295, 1320, 1344, 1373, 1408, 1479, 1522, 1588, 1606, 1635, 1658, 1747, 1779, 1837, 1898, 1969, 2061, 2103, 2176, 2208, 2264, 2395, 2451, 2514, 2572, 2653, 2703, 2743, 2781, 2815, 2905, 3070, 3229, 3386, 3554]}, {'tripIntervalsId': 159737934, 'tripPatternId': 16104388, 'intervals': [39, 102, 158, 187, 253, 295, 391, 444, 486, 538, 577, 619, 695, 763, 822, 845, 878, 910, 936, 961, 992, 1022, 1066, 1110, 1144, 1196, 1228, 1261, 1273, 1295, 1320, 1344, 1373, 1408, 1479, 1522, 1588, 1606, 1635, 1658, 1747, 1779, 1837, 1884, 1938, 2009, 2041, 2097, 2122, 2165, 2266, 2309, 2358, 2402, 2464, 2503, 2534, 2564, 2590, 2659, 2786, 2909, 3030, 3159]}, {'tripIntervalsId': 159737774, 'tripPatternId': 16104388, 'intervals': [43, 112, 173, 204, 276, 321, 425, 483, 528, 584, 627, 673, 756, 829, 893, 918, 954, 989, 1017, 1045, 1079, 1112, 1159, 1207, 1244, 1301, 1336, 1371, 1385, 1409, 1436, 1462, 1494, 1532, 1609, 1656, 1728, 1748, 1780, 1805, 1902, 1937, 2000, 2051, 2110, 2187, 2222, 2283, 2310, 2357, 2466, 2513, 2566, 2614, 2682, 2724, 2757, 2789, 2817, 2892, 3030, 3163, 3294, 3434]}, {'tripIntervalsId': 159737931, 'tripPatternId': 16104388, 'intervals': [51, 133, 206, 243, 329, 383, 508, 577, 631, 687, 730, 776, 859, 932, 996, 1021, 1057, 1092, 1120, 1148, 1182, 1215, 1262, 1310, 1347, 1404, 1439, 1474, 1488, 1512, 1539, 1565, 1597, 1635, 1712, 1759, 1831, 1851, 1883, 1908, 2005, 2040, 2103, 2154, 2213, 2290, 2325, 2386, 2413, 2460, 2569, 2616, 2669, 2717, 2785, 2827, 2860, 2892, 2920, 2995, 3133, 3266, 3397, 3537]}]}]}}
+
+
+def moovit_option(name, default=None):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
+@st.cache_resource
+def moovit_state():
+    return {"lock": threading.RLock(), "cache": {}, "blocked_until": 0,
+            "error": "", "next": 0.0}
+
+
+def moovit_request(endpoint, payload, ttl):
+    """Tek kaynak önbelleği; aynı istek dönüşü bitmeden yeniden atılmaz."""
+    if endpoint not in ("group-trips", "lines-arrivals"):
+        raise ApiError("Moovit: tanımsız servis.")
+    if moovit_option("MOOVIT_ENABLED", MOOVIT_CONFIG_DEFAULT) is not True:
+        raise ApiError("Moovit bağlantısı ayarlardan kapatılmış.")
+    import json
+    from email.utils import parsedate_to_datetime
+    key = (endpoint, json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    state = moovit_state()
+    with state["lock"]:
+        now = time.monotonic()
+        item = state["cache"].get(key)
+        if item and now < item[0]:
+            return item[1]
+        if now < state["blocked_until"]:
+            raise ApiError(state["error"] or "Moovit geçici olarak bekletiliyor.")
+        delay = state["next"] - now
+        if delay > 0:
+            time.sleep(delay)
+        state["next"] = time.monotonic() + 1.0
+        headers = {"Accept": "application/json", "Content-Type": "application/json",
+                   "moovit_metro_id": "3663", "moovit_customer_id": "4908"}
+        # Yalnız sağlayıcının uygulamaya tahsis ettiği, sunucu kullanımına
+        # izinli Bearer kimlik bilgisi varsa kullanılır. Tarayıcı tokenı değil.
+        token = moovit_option("MOOVIT_SERVICE_BEARER", "")
+        if isinstance(token, str) and token.strip():
+            headers["Authorization"] = "Bearer " + token.strip()
+        try:
+            response = requests.post(MOOVIT_BASE + endpoint, json=payload,
+                                     headers=headers, timeout=(4, 8), allow_redirects=False)
+            if response.status_code != 200:
+                code = response.status_code
+                # Yetki reddinde otomatik yenileme isteği yağdırmaz.
+                pause = 3600 if code in (401, 403) else 120 if code in (429, 503) else 60
+                try:
+                    pause = max(pause, int(response.headers.get("Retry-After", "0")))
+                except (ValueError, TypeError):
+                    try:
+                        pause = max(pause, (parsedate_to_datetime(response.headers["Retry-After"]) -
+                                            datetime.now(timezone.utc)).total_seconds())
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        pass
+                state["blocked_until"] = time.monotonic() + pause
+                state["error"] = (f"Moovit HTTP {code}. " +
+                                  ("Sunucu erişim yetkisi gerekiyor; Otobüs Nerede çalışmaya devam eder."
+                                   if code in (401, 403) else "Sağlayıcı geçici olarak bekletiliyor."))
+                raise ApiError(state["error"], code)
+            value = response.json()
+            if endpoint == "lines-arrivals" and not isinstance(value, list):
+                raise ValueError("Varış yanıtı liste değil")
+            if endpoint == "group-trips" and not isinstance(value, dict):
+                raise ValueError("Tarife yanıtı nesne değil")
+            if endpoint == "lines-arrivals":
+                polls = [x.get("nextPollingIntervalSecs") for x in value if isinstance(x, dict)]
+                polls = [x for x in polls if isinstance(x, (int, float)) and 0 < x <= 3600]
+                ttl = max(ttl, max(polls, default=20))
+            if len(state["cache"]) >= 256:
+                state["cache"] = {k:v for k,v in state["cache"].items() if v[0] > time.monotonic()}
+                if len(state["cache"]) >= 256:
+                    state["cache"].pop(next(iter(state["cache"])))
+            state["cache"][key] = (time.monotonic() + ttl, value)
+            return value
+        except (requests.exceptions.RequestException, ValueError) as exc:
+            state["blocked_until"] = time.monotonic() + 60
+            state["error"] = f"Moovit bağlantı/yanıt hatası ({type(exc).__name__}). Otobüs Nerede etkilenmez."
+            raise ApiError(state["error"]) from exc
+
+
+def moovit_date():
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Europe/Istanbul")).date()
+    return today.isoformat(), (today - date(1970, 1, 1)).days
+
+
+def moovit_hhmm(ms, seconds=False):
+    from zoneinfo import ZoneInfo
+    try:
+        return datetime.fromtimestamp(float(ms)/1000, timezone.utc).astimezone(
+            ZoneInfo("Europe/Istanbul")).strftime("%H:%M:%S" if seconds else "%H:%M")
+    except (ValueError, OverflowError, TypeError, OSError):
+        return "—"
+
+
+def moovit_schedule(raw, group_id):
+    """HAR'da doğrulanan tarifeyi ayrı yön/pattern/stop dizilerine dönüştürür."""
+    if not isinstance(raw, dict):
+        raise ApiError("Moovit: geçersiz tarife.")
+    group = raw.get("syncedLineGroup")
+    if not isinstance(group, dict) or group.get("groupId") != group_id:
+        raise ApiError("Moovit: hat grubu doğrulanamadı.")
+    stops = {int(x["stopId"]): {"id": int(x["stopId"]), "name": str(x.get("stopName") or ""),
+                               "code": str(x.get("stopCode") or "")}
+             for x in raw.get("syncedStops", []) if isinstance(x, dict) and isinstance(x.get("stopId"), int)}
+    patterns = {}
+    for x in raw.get("syncedPatterns", []):
+        if not isinstance(x, dict) or not isinstance(x.get("tripPatternId"), int):
+            continue
+        ids, names = x.get("stopIds", []), x.get("stopNames", [])
+        if not isinstance(ids, list) or not ids or not all(isinstance(i,int) for i in ids):
+            continue
+        if not isinstance(names, list):
+            names = []
+        patterns[x["tripPatternId"]] = [
+            stops.get(i, {"id": i, "name": str(names[n]) if n < len(names) else str(i), "code": ""})
+            for n,i in enumerate(ids)]
+    lines = {}
+    for line in raw.get("lineTrips", {}).get("linesTrips", []):
+        if not isinstance(line, dict) or not isinstance(line.get("lineId"), int):
+            continue
+        intervals = {x["tripIntervalsId"]:x for x in line.get("tripIntervals", [])
+                     if isinstance(x, dict) and "tripIntervalsId" in x}
+        trips = []
+        pids = set()
+        for g in line.get("tripGroups", []):
+            if not isinstance(g, dict):
+                continue
+            iv = intervals.get(g.get("tripIntervalsId"), {})
+            pid = iv.get("tripPatternId")
+            if pid not in patterns:
+                continue
+            pids.add(pid)
+            offsets = iv.get("intervals", [])
+            # Her interval başlangıçtan itibaren saniyedir, ilk durak 0.
+            if isinstance(offsets, list) and len(offsets) == len(patterns[pid])-1:
+                offsets = [0] + offsets
+            if (not isinstance(offsets, list) or len(offsets) != len(patterns[pid])
+                or not all(isinstance(i,(int,float)) and 0 <= i <= 86400 for i in offsets)
+                or offsets != sorted(offsets)):
+                offsets = []
+            for ms in g.get("departuresUtc", []):
+                if isinstance(ms,(int,float)) and 0 < ms < 10**14:
+                    trips.append({"ms": int(ms), "pattern": pid, "offsets": offsets})
+        lines[line["lineId"]] = {"pattern_ids": sorted(pids), "trips": sorted(trips,key=lambda x:x["ms"])}
+    for x in group.get("lineSummaries", []):
+        if isinstance(x,dict) and x.get("lineId") in lines:
+            lines[x["lineId"]]["name"] = str(x.get("destination") or x["lineId"])
+    if not lines or not patterns:
+        raise ApiError("Moovit: yön veya durak dizisi eksik.")
+    return {"lines":lines, "patterns":patterns}
+
+
+def moovit_arrivals(raw, schedule, line_id, stop_id, now_ms=None):
+    """SCHEDULED araçlar GPS aracı sayılmaz; hat/durak eşleşmesi zorunlu."""
+    now_ms = time.time()*1000 if now_ms is None else now_ms
+    rows = []
+    matching = [x for x in raw if isinstance(x,dict) and x.get("stopId") == stop_id
+                and isinstance(x.get("lineArrivals"),dict)
+                and x["lineArrivals"].get("lineId") == line_id]
+    if len(matching) != 1 or not isinstance(matching[0]["lineArrivals"].get("arrivals"),list):
+        raise ApiError("Moovit: istenen hat/durak yanıtla eşleşmedi.")
+    for a in matching[0]["lineArrivals"]["arrivals"]:
+        if not isinstance(a,dict):
+            continue
+        v = a.get("vehicleLocation")
+        v = v if isinstance(v,dict) else {}
+        plate = str(v.get("vehicleId") or "")
+        rt, plan = a.get("rtEtdUTC"), a.get("staticEtdUTC")
+        realtime = isinstance(rt,(int,float)) and 0 < rt < 10**14
+        planned = isinstance(plan,(int,float)) and 0 < plan < 10**14
+        if not realtime and not planned:
+            continue
+        sample = v.get("vehicleSampleTimeUtc")
+        age = (now_ms-sample)/1000 if isinstance(sample,(int,float)) else None
+        source = v.get("locationSource")
+        live = bool(realtime and is_plate(plate) and source == 1 and not plate.startswith("SCHEDULED:"))
+        fresh = live and age is not None and -10 <= age <= MOOVIT_MAX_GPS_AGE
+        loc = v.get("latlon") if isinstance(v.get("latlon"),dict) else {}
+        try:
+            xy = coords(float(loc["latitude"])/1e6,float(loc["longitude"])/1e6) if fresh else None
+        except (KeyError, TypeError, ValueError):
+            xy = None
+        pid = a.get("patternId")
+        seq = schedule["patterns"].get(pid, [])
+        pr = v.get("progress") if isinstance(v.get("progress"),dict) else {}
+        idx, target = pr.get("nextStopIndex"), a.get("stopIndex")
+        target_ok = (isinstance(target,int) and 0 <= target < len(seq) and seq[target]["id"] == stop_id)
+        idx_ok = isinstance(idx,int) and 0 <= idx < len(seq)
+        remaining = target-idx if fresh and target_ok and idx_ok and target >= idx else None
+        rows.append({"plate":plate if live else None, "kind":"Canlı GPS" if fresh else
+                     "GPS eski/belirsiz" if live else "Tarifeli" if not realtime else "Tahmin (GPS doğrulanmadı)",
+                     "live":fresh,"rt":rt if realtime else None,"planned":plan if planned else None,
+                     "eta":(rt-now_ms)/60000 if fresh and rt >= now_ms else None,
+                     "delay":(rt-plan)/60000 if fresh and planned else None,
+                     "remaining":remaining,"next":seq[idx]["name"] if fresh and idx_ok else None,
+                     "idx":idx if fresh and idx_ok and target_ok else None,"pattern":pid,"xy":xy,
+                     "line":line_id,"stop":stop_id,"sample":sample if live else None})
+    return rows
+
+
+def moovit_pair(rows, plates):
+    """Yalnız aynı hat, pattern ve hedef durağındaki iki taze GPS kaydı."""
+    found = [[r for r in rows if r["live"] and r["plate"] and
+              plate_key(r["plate"]) == plate_key(p)] for p in plates]
+    if len(found) != 2 or any(len(f)!=1 for f in found):
+        return None
+    a,b = found[0][0],found[1][0]
+    if a["eta"] is None or b["eta"] is None or (a["line"],a["stop"],a["pattern"]) != (b["line"],b["stop"],b["pattern"]):
+        return None
+    gap = abs(a["idx"]-b["idx"]) if a["idx"] is not None and b["idx"] is not None else None
+    return {"gap":gap,"minutes":abs(a["rt"]-b["rt"])/60000,
+            "leader":a["plate"] if a["rt"]<b["rt"] else b["plate"] if b["rt"]<a["rt"] else "—"}
+
+
+@st.cache_data
+def moovit_archive():
+    return moovit_schedule(MOOVIT_ARCHIVE, MOOVIT_GROUPS["B33"])
+
+
+def moovit_stop_ids():
+    # Arşivdeki gerçek, Moovit'e özgü ID'ler; Otobüs Nerede ile aynı kabul edilmez.
+    return {str(s["id"]) for seq in moovit_archive()["patterns"].values() for s in seq}
+
+
+def moovit_context(parsed, raw, result):
+    codes = parsed["value"] if parsed["kind"]=="compare" else [parsed["value"]] if parsed["kind"]=="route" else []
+    codes = list(codes) + [r["hatkodu"] for r in result.get("rows",[])]
+    if (any(route_key(c)=="B33" for c in codes)
+        or re.search(r"(?<![A-Z0-9])B\s*/?\s*33(?![A-Z0-9])", fold(raw))
+        or result.get("moovit_target")):
+        return "B33"
+    return None
+
+
+def moovit_panel(parsed, raw, result):
+    code = moovit_context(parsed,raw,result)
+    if not code:
+        return
+    st.subheader("Moovit · B/33 sefer ve varış analizi")
+    st.caption("Pilot hat B33. Moovit durağı ve hat yönü kendi kimlikleriyle sorgulanır; bu servis tüm filo listesini vermez.")
+    date, day = moovit_date()
+    archive = False
+    try:
+        data = moovit_request("group-trips", {"lineGroupId": MOOVIT_GROUPS[code],
+                                             "dayOffset": day, "isExtended": 1, "revision": 0}, MOOVIT_DAY_TTL)
+        schedule = moovit_schedule(data,MOOVIT_GROUPS[code])
+        from zoneinfo import ZoneInfo
+        from datetime import date as calendar_date, timedelta
+        expected = calendar_date.fromisoformat(date)
+        dates = {datetime.fromtimestamp(t["ms"]/1000,timezone.utc).astimezone(ZoneInfo("Europe/Istanbul")).date()
+                 for line in schedule["lines"].values() for t in line["trips"]}
+        if dates and (expected not in dates or dates - {expected, expected+timedelta(days=1)}):
+            raise ApiError("Moovit: tarife tarihi istenen günle eşleşmiyor.")
+        st.caption("Moovit tarife tarihi: "+date+" · Planlı seferler")
+    except (ApiError,TypeError,ValueError,KeyError,AttributeError) as e:
+        schedule = moovit_archive()
+        archive = True
+        st.warning(f"Moovit güncel tarifesi alınamadı. {str(e) if isinstance(e,ApiError) else 'Yanıt doğrulanamadı.'}")
+        st.caption("Tarife ve durak listesi 25.12.2026 HAR arşivinden; güncel/gerçekleşmiş sefer olarak gösterilmez.")
+    wanted = parsed["value"] if parsed["kind"]=="plate_pair" else [parsed["value"]] if parsed["kind"]=="plate" else []
+    for lid,line in sorted(schedule["lines"].items()):
+        departures = sorted({t["ms"] for t in line["trips"]})
+        name = line.get("name") or str(lid)
+        c1,c2 = st.columns([3,1])
+        c1.markdown("**"+name+"**")
+        c2.metric("Tarifeli sefer",len(departures))
+        if departures:
+            with st.expander(f"Sefer saatleri · {name}"):
+                st.write(" · ".join(moovit_hhmm(x) for x in departures))
+    options = {}
+    target = result.get("moovit_target")
+    for lid,line in schedule["lines"].items():
+        for pid in line["pattern_ids"]:
+            for s in schedule["patterns"].get(pid,[]):
+                label = f'{line.get("name",lid)} · {s["name"]} ({s["id"]})'
+                options[label] = (lid,s["id"],pid)
+    if not options:
+        st.caption("Moovit'te seçilebilir durak yok.")
+        return
+    # Bilinen Moovit ID girildiyse otomatik olarak o durağı seçer.
+    labels = list(options)
+    if target:
+        matches = [label for label in labels if str(options[label][1])==str(target)]
+        if matches:
+            labels=matches
+    # B33 hat sorgusunda ilk canlı kontrol, doğrulanmış ara durak Çalı 2.
+    # Kullanıcı başka durağı seçebilir; plaka aramasında hedef uydurulmaz.
+    default_index = 1 if target and labels else 0
+    if parsed["kind"]=="route" and not target:
+        default_index = next((i+1 for i,label in enumerate(labels)
+                              if options[label][1]==1541639979 and options[label][0]==7168376),0)
+    choice = remember_select("Moovit hedef durağı",["Durak seçiniz"]+labels,
+                             key="moovit_stop_"+code,index=default_index)
+    if choice not in options:
+        return
+    lid,sid,pid = options[choice]
+    line = schedule["lines"][lid]
+    planned_at_stop = []
+    for trip in line["trips"]:
+        seq = schedule["patterns"].get(trip["pattern"],[])
+        indices = [i for i,s in enumerate(seq) if s["id"]==sid]
+        if len(indices)==1 and len(trip["offsets"])==len(seq):
+            planned_at_stop.append(trip["ms"]+trip["offsets"][indices[0]]*1000)
+    with st.expander("Seçilen durakta tarifeli saatler" + (" · arşiv" if archive else "")):
+        if planned_at_stop:
+            st.write(" · ".join(moovit_hhmm(ms) for ms in sorted(set(planned_at_stop))))
+        else:
+            st.caption("Durak tarifesi hesaplanamadı.")
+    try:
+        raw = moovit_request("lines-arrivals", {"params":{"lineStopPairs":[{"stopId":sid,"lineId":lid}]}}, 10)
+        rows = moovit_arrivals(raw,schedule,lid,sid)
+    except (ApiError,TypeError,ValueError,KeyError,AttributeError) as e:
+        st.warning(str(e) if isinstance(e,ApiError) else "Moovit varış yanıtı doğrulanamadı.")
+        return
+    live = [r for r in rows if r["live"]]
+    st.caption("Canlı kayıtlar yalnız seçilen hat/durağın tahmini varışlarıdır. GPS örneği 120 saniyeden eskiyse canlı haritaya eklenmez.")
+    st.dataframe(pd.DataFrame([{"Plaka":r["plate"] or "—","Durum":r["kind"],
+        "Sonraki durak":r["next"] or "—","Kalan durak aralığı":r["remaining"],
+        "Tahmini dk":round(r["eta"],1) if r["eta"] is not None else None,
+        "Tarifeli saat":moovit_hhmm(r["planned"],True),
+        "Canlı tahmin":moovit_hhmm(r["rt"],True) if r["live"] else "—",
+        "Tarife farkı (dk)":round(r["delay"],1) if r["delay"] is not None else None,
+        "GPS saati":moovit_hhmm(r["sample"],True)} for r in rows]),hide_index=True,use_container_width=True)
+    if not rows:
+        st.info("Seçilen durağa yaklaşan kayıt dönmedi; hattın boş olduğu anlamına gelmez.")
+    if wanted:
+        selected = [r for r in live if plate_key(r["plate"]) in set(wanted)]
+        for r in selected:
+            st.info(f'{r["plate"]} · sonraki durak: {r["next"] or "—"} · '+
+                    (f'{r["eta"]:.1f} dk tahmini varış' if r["eta"] is not None else "ETA yok"))
+        if not selected:
+            st.caption("Aranan plaka bu hedefteki Moovit canlı varışlarında yok; bu tüm araçları kapsamaz.")
+        if len(wanted)==2:
+            comparison=moovit_pair(rows,wanted)
+            if comparison:
+                a,b,c=st.columns(3)
+                a.metric("Durak sırası farkı",comparison["gap"] if comparison["gap"] is not None else "—")
+                b.metric("Canlı ETA farkı",f'{comparison["minutes"]:.1f} dk')
+                c.metric("Önce varması beklenen",comparison["leader"])
+            else:
+                st.caption("İki plakanın aynı hedefte doğrulanmış canlı tahmini yok; Moovit fark hesaplanmadı.")
+    points=[r for r in live if r["xy"]]
+    if points:
+        m=folium.Map(location=points[0]["xy"],zoom_start=13)
+        for r in points:
+            folium.Marker(r["xy"],tooltip=escape(r["plate"]),icon=folium.Icon(color="blue",icon="bus",prefix="fa")).add_to(m)
+        if len(points)>1:m.fit_bounds([r["xy"] for r in points])
+        st_folium(m,height=350,use_container_width=True,key="moovit_map_"+str(lid)+"_"+str(sid),returned_objects=[])
+
+
 def alternative_ui():
     st.title("🚌 CNTOOTURK | Ulaşım Kontrol Merkezi")
-    st.caption("Otobüs Nerede • Canlı filo ve durak analizi • Tek arama")
+    st.caption("Otobüs Nerede • Moovit B33 pilotu • Canlı filo ve durak analizi • Tek arama")
     st.caption("Ücretsiz kural tabanlı doğal dil sorgulaması; üretken yapay zekâ değildir. Hız ve yolcu verileri yayınlanmıyor.")
     with st.form('unified_search'):
-        query=st.text_input('Hat, plaka veya ulaşım sorusu',placeholder='B/12 | 16M10171 ve 16M10172 | durak 3058')
+        query=st.text_input('Hat, plaka veya ulaşım sorusu',placeholder='B/33 | 16M10171 ve 16M10172 | durak 46510448')
         go=st.form_submit_button('SORGULA',type='primary')
     if go:
         parsed=parse_query(query)
         if parsed['kind']=='unknown':
             st.warning('Örnek: B/12, 16M10171 nerede, B/12 ile B/38 karşılaştır, durak 3058.')
             return
-        for key in ('unified_result','unified_selected','remember_unified_selected','pair_target','remember_pair_target'):
+        for key in ('unified_result','unified_selected','remember_unified_selected','pair_target','remember_pair_target','moovit_stop_B33','remember_moovit_stop_B33'):
             st.session_state.pop(key,None)
         st.session_state.active_query=(parsed,query)
     if 'active_query' not in st.session_state:
@@ -977,6 +1354,11 @@ def live_results():
     if result['errors']:
         with st.expander(f"Başarısız sorgular ({len(result['errors'])})",expanded=not rows):
             st.text('\n'.join(result['errors']))
+    try:
+        moovit_panel(parsed,query,result)
+    except Exception as exc:
+        # İkinci veri kaynağının arayüzü dahi birincil sistemi bozmasın.
+        st.warning(f"Moovit paneli geçici olarak kullanılamıyor ({type(exc).__name__}). Otobüs Nerede sonuçları devam ediyor.")
     if kind=='stop':
         if 'stop' in result:
             show_arrivals(result['stop'])
@@ -1045,7 +1427,7 @@ def live_results():
     selected=remember_select('Detay ve harita için araç',[v['plaka'] for v in rows],key='unified_selected')
     vehicle_detail(next(v for v in rows if v['plaka']==selected),store,result['target_id'],result['raw'])
 
-# Tek veri kaynağı: Otobüs Nerede. Yetki yoksa başka sunucuya istek atılmaz.
+# Birincil kaynak: Otobüs Nerede; Moovit B33 pilotu ayrı bağlantı ve önbellek kullanır.
 try:
     alt_enabled = st.secrets.get("OTOBUSNEREDE_AUTHORIZED", True) is True
 except Exception:
