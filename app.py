@@ -599,7 +599,8 @@ def navigation_files(code, direction, path, stops):
     gpx = ET.Element('gpx', {'xmlns': gpx_ns, 'version': '1.1', 'creator': 'CNTOOTURK Ulaşım Kontrol Merkezi'})
     metadata = elem(gpx, 'metadata')
     elem(metadata, 'name', label)
-    elem(metadata, 'desc', description)
+    gpx_description = 'Taha Güler tarafından güzergah modlanmıştır.\n' + description
+    elem(metadata, 'desc', gpx_description)
     for stop in stops:
         wpt = elem(gpx, 'wpt', lat=str(stop['lat']), lon=str(stop['lng']))
         elem(wpt, 'name', f"{stop['seq']:02d}. {stop['stopName']}")
@@ -607,7 +608,7 @@ def navigation_files(code, direction, path, stops):
         elem(wpt, 'sym', 'Bus Stop')
     trk = elem(gpx, 'trk')
     elem(trk, 'name', label)
-    elem(trk, 'desc', description)
+    elem(trk, 'desc', gpx_description)
     seg = elem(trk, 'trkseg')
     for lat, lon in path:
         elem(seg, 'trkpt', lat=str(lat), lon=str(lon))
