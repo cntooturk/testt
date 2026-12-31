@@ -530,6 +530,181 @@ def ordered_stops(data):
     return rows
 
 
+# ---- GÜZERGÂH / NAVİGASYON DIŞA AKTARIMI ----
+# Araç takip haritası ile aynı route_stops() yanıtını kullanır.
+# Yeni ağ isteği, harita ekranından piksel dönüşümü, yol tahmini veya
+# duraklar arasına düz çizgi ekleme yapılmaz.
+def navigation_geometry(data, code, direction):
+    if not isinstance(data, dict) or data.get('error') or data.get('success') is False:
+        raise ValueError('Geçerli güzergâh yanıtı yok.')
+    for field in ('routeCode', 'displayRouteCode'):
+        if data.get(field) and route_key(data[field]) != route_key(code):
+            raise ValueError('Yanıttaki hat kodu ile sorgulanan hat uyuşmuyor.')
+    response_direction = str(data.get('direction', ''))
+    if response_direction in ('0', '1') and response_direction != str(direction):
+        raise ValueError('Yanıttaki yön ile sorgulanan yön uyuşmuyor.')
+    raw_path = data.get('path')
+    if not isinstance(raw_path, list) or len(raw_path) < 2:
+        raise ValueError('API yol geometrisi (path) göndermedi.')
+    path = []
+    for xy in raw_path:
+        p = coords(*xy) if isinstance(xy, (list, tuple)) and len(xy) == 2 else None
+        if not p:
+            raise ValueError('Yol geometrisinde geçersiz koordinat var.')
+        path.append(p)
+    if len(set(path)) < 2:
+        raise ValueError('Yol geometrisi tek konumdan oluşuyor.')
+    raw_stops = data.get('stops')
+    if not isinstance(raw_stops, list) or len(raw_stops) < 2:
+        raise ValueError('API durak listesi eksik.')
+    stops = ordered_stops(data)
+    if len(stops) != len(raw_stops):
+        raise ValueError('Durak sıra/kimlik bilgisi eksik veya hatalı.')
+    ordered = []
+    for stop in stops:
+        p = coords(stop.get('lat'), stop.get('lng'))
+        name = str(stop.get('stopName') or '').strip()
+        sid = str(stop.get('stopId') or '').strip()
+        if not p or not name or not sid:
+            raise ValueError('En az bir durağın adı, kimliği veya koordinatı eksik.')
+        ordered.append({'seq': int(stop['seq']), 'stopId': sid, 'stopName': name,
+                        'lat': p[0], 'lng': p[1]})
+    return path, ordered
+
+
+def navigation_files(code, direction, path, stops):
+    # GPX koordinat sırası enlem/boylam; KML boylam/enlem.
+    # GPX trkpt sırasının ve nokta sayısının tamamı API yol geometrisidir.
+    from xml.etree import ElementTree as ET
+    import json
+
+    gpx_ns = 'http://www.topografix.com/GPX/1/1'
+    kml_ns = 'http://www.opengis.net/kml/2.2'
+    label = f'{code} • Bursa • Yön {direction}'
+    description = ('Kaynak: Otobüs Nerede, mevcut araç takip haritasının API koordinatları. '
+                   'GPX izi yol geometrisini korur; uygulamanın rotayı yeniden hesaplamaması önerilir. '
+                   'Otobüs kullanımına uygunluk, geçici yol kapanışları ve güncel güzergâh saha ekibince doğrulanmalıdır.')
+
+    # Construct namespaces locally without mutating ElementTree's process-wide
+    # namespace registry on concurrent Streamlit sessions.
+    def elem(parent, tag, value=None, **attrs):
+        child = ET.SubElement(parent, tag, attrs)
+        if value is not None:
+            child.text = str(value)
+        return child
+
+    def xml(root):
+        return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+    gpx = ET.Element('gpx', {'xmlns': gpx_ns, 'version': '1.1', 'creator': 'CNTOOTURK Ulaşım Kontrol Merkezi'})
+    metadata = elem(gpx, 'metadata')
+    elem(metadata, 'name', label)
+    elem(metadata, 'desc', description)
+    for stop in stops:
+        wpt = elem(gpx, 'wpt', lat=str(stop['lat']), lon=str(stop['lng']))
+        elem(wpt, 'name', f"{stop['seq']:02d}. {stop['stopName']}")
+        elem(wpt, 'desc', f"Durak ID: {stop['stopId']}")
+        elem(wpt, 'sym', 'Bus Stop')
+    trk = elem(gpx, 'trk')
+    elem(trk, 'name', label)
+    elem(trk, 'desc', description)
+    seg = elem(trk, 'trkseg')
+    for lat, lon in path:
+        elem(seg, 'trkpt', lat=str(lat), lon=str(lon))
+
+    kml = ET.Element('kml', {'xmlns': kml_ns})
+    doc = elem(kml, 'Document')
+    elem(doc, 'name', label)
+    elem(doc, 'description', description)
+    style = elem(doc, 'Style', id='busroute')
+    line = elem(style, 'LineStyle')
+    elem(line, 'color', 'ff88940d')
+    elem(line, 'width', '5')
+    pm = elem(doc, 'Placemark')
+    elem(pm, 'name', label)
+    elem(pm, 'styleUrl', '#busroute')
+    line = elem(pm, 'LineString')
+    elem(line, 'tessellate', '1')
+    elem(line, 'coordinates', ' '.join(f'{lon},{lat},0' for lat, lon in path))
+    folder = elem(doc, 'Folder')
+    elem(folder, 'name', 'Sıralı duraklar')
+    for stop in stops:
+        pm = elem(folder, 'Placemark')
+        elem(pm, 'name', f"{stop['seq']:02d}. {stop['stopName']}")
+        elem(pm, 'description', f"Durak ID: {stop['stopId']}")
+        p = elem(pm, 'Point')
+        elem(p, 'coordinates', f"{stop['lng']},{stop['lat']},0")
+
+    # Dışa aktarılan JSON yalnızca yol/durak verisi içerir; canlı araç ya da
+    # oturum bilgisi içermez. Diğer araçlarla yeniden işlenebilir.
+    route_json = json.dumps({'routeCode': code, 'direction': str(direction),
+                             'path': path, 'stops': stops},
+                            ensure_ascii=False, indent=2).encode('utf-8')
+
+    # Reject malformed XML rather than offer unreadable download files.
+    gpx_bytes, kml_bytes = xml(gpx), xml(kml)
+    ET.fromstring(gpx_bytes)
+    ET.fromstring(kml_bytes)
+    return gpx_bytes, kml_bytes, route_json
+
+
+def navigation_panel(code, details, scope, show_map=False):
+    ready = []
+    missing = []
+    for (c, d), data in sorted(details.items(), key=lambda item: item[0][1]):
+        if c != code:
+            continue
+        try:
+            path, stops = navigation_geometry(data, c, d)
+            files = navigation_files(c, d, path, stops)
+            ready.append((d, path, stops, files))
+        except (ValueError, TypeError, KeyError, SyntaxError) as exc:
+            missing.append(f'Yön {d}: {exc}')
+    with st.expander('🧭 Güzergâh ve navigasyon dosyaları', expanded=True):
+        if not ready:
+            st.caption('İndirilebilir doğrulanmış güzergâh koordinatları alınamadı.')
+            for msg in missing:
+                st.caption(msg)
+            return
+        st.caption('Araç takip haritası ile aynı API yol çizgisi ve durak koordinatları; tahmini rota oluşturulmaz.')
+        for d, path, stops, files in ready:
+            st.markdown(f"**{code} · Yön {d}**")
+            st.caption(f"{stops[0]['stopName']} → {stops[-1]['stopName']} | {len(stops)} durak · {len(path)} yol noktası")
+            fname = re.sub(r'[^\w-]+', '', str(code).replace('/', ''), flags=re.UNICODE) or 'hat'
+            prefix = f'{fname}_yon{d}'
+            a, b, c = st.columns(3)
+            a.download_button('GPX · OsmAnd', data=files[0], file_name=prefix+'.gpx',
+                              mime='application/gpx+xml', key=f'{scope}_{prefix}_nav_gpx', on_click='ignore')
+            b.download_button('KML · Google My Maps', data=files[1], file_name=prefix+'.kml',
+                              mime='application/vnd.google-earth.kml+xml', key=f'{scope}_{prefix}_nav_kml', on_click='ignore')
+            c.download_button('Güzergâh JSON', data=files[2], file_name=prefix+'.json',
+                              mime='application/json', key=f'{scope}_{prefix}_nav_json', on_click='ignore')
+        for msg in missing:
+            st.caption(msg)
+        if show_map:
+            # Canlı araç bulunmasa da aynı koordinatlardan sabit harita göster.
+            m = folium.Map(location=ready[0][1][0], zoom_start=13)
+            bounds = []
+            colors = ['#0d9488', '#2563eb']
+            for d, path, stops, _ in ready:
+                color = colors[int(d) % len(colors)]
+                layer = folium.FeatureGroup(name=f'Yön {d}', show=True).add_to(m)
+                folium.PolyLine(path, color=color, weight=4, opacity=.85).add_to(layer)
+                for stop in stops:
+                    tooltip = escape(f"{stop['seq']}. {stop['stopName']}")
+                    p = [stop['lat'], stop['lng']]
+                    folium.CircleMarker(p, radius=4, tooltip=tooltip, color=color,
+                                        fill=True, fill_opacity=.7).add_to(layer)
+                    bounds.append(p)
+                bounds.extend(path)
+            if len(ready) > 1:
+                folium.LayerControl().add_to(m)
+            m.fit_bounds(bounds)
+            st_folium(m, height=380, use_container_width=True,
+                      key=f'{scope}_{code}_route_only_map', returned_objects=[])
+        st.caption('GPX izi sabit hat güzergâhıdır. Aktif kullanım öncesinde yol kısıtları ve güzergâh doğrulanmalıdır.')
+
+
 def associated_stops(bus, data):
     stops = ordered_stops(data)
     matches = [i for i,x in enumerate(stops) if str(x["stopId"]) == str(bus.get("stopId"))]
@@ -799,7 +974,7 @@ def pair_detail(rows,store,target_id=None):
         show_arrivals(arrivals)
 
 
-def vehicle_detail(bus, store, target_id=None, raw=""):
+def vehicle_detail(bus, store, target_id=None, raw="", show_navigation=True):
     st.subheader(bus['plaka'])
     a,b,c,d = st.columns(4)
     metric(a, 'HAT', bus['hatkodu'] or '—')
@@ -854,6 +1029,9 @@ def vehicle_detail(bus, store, target_id=None, raw=""):
             folium.CircleMarker(p,radius=4,tooltip=escape(str(x.get('stopName',''))),color='#0d9488').add_to(m)
     folium.Marker([lat,lon],tooltip=escape(bus['plaka']),icon=folium.Icon(color='red',icon='bus',prefix='fa')).add_to(m)
     st_folium(m,width=700,height=350,key='vehicle_map',returned_objects=[])
+    if show_navigation and data:
+        navigation_panel(bus['hatkodu'], {(bus['hatkodu'], bus['direction']): data},
+                         scope='vehicle_'+plate_key(bus['plaka']))
     if stops:
         with st.expander('Sıralı duraklar'):
             st.dataframe(pd.DataFrame([{'Sıra':x['seq'],'Durak':x.get('stopName'),'ID':x['stopId']} for x in stops]),hide_index=True,use_container_width=True)
@@ -1490,6 +1668,7 @@ def live_results():
                 details[(code,d)]=route_stops(code,d,store)
             except ApiError as e:
                 st.caption(f"{code} yön {d}: durak listesi alınamadı ({e})")
+        navigation_panel(code, details, scope='route', show_map=not rows)
         options={f"{'Gidiş' if d==0 else 'Dönüş'} · {x['seq']} · {x.get('stopName')} ({x['stopId']})":str(x['stopId']) for (c,d),data in details.items() for x in ordered_stops(data)}
         target=result['target_id']
         if not target and options:
@@ -1521,7 +1700,8 @@ def live_results():
     st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True)
     st.caption('Durak sırası API verisidir; aracın durağı geçip geçmediği kesin değildir.')
     selected=remember_select('Detay ve harita için araç',[v['plaka'] for v in rows],key='unified_selected')
-    vehicle_detail(next(v for v in rows if v['plaka']==selected),store,result['target_id'],result['raw'])
+    vehicle_detail(next(v for v in rows if v['plaka']==selected),store,result['target_id'],result['raw'],
+                   show_navigation=(kind!='route'))
 
 # Birincil kaynak: Otobüs Nerede; Moovit açık B33 tarifesi ayrı bağlantı ve önbellek kullanır.
 try:
